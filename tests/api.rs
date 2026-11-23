@@ -1677,3 +1677,55 @@ async fn resumable_multipart_upload_flow() {
     let gone2 = f.app.clone().oneshot(req("GET", &format!("/api/uploads/{id2}"))).await.unwrap();
     assert_eq!(gone2.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn dedup_identical_overwrite_leaves_no_link_files_and_recursive_list_aggregates() {
+    let f = fixture();
+    let payload = b"same-content-overwritten-repeatedly";
+    put_file(&f.app, "sync/v1/trx/a.json", payload).await;
+    put_file(&f.app, "sync/v1/trx/a.json", payload).await;
+    put_file(&f.app, "sync/v1/trx/a.json", payload).await;
+    put_file(&f.app, "sync/v1/heads/h.json", b"12345").await;
+
+    // Verify ZERO leaked .link or .ostore-tmp-* files in trx dir.
+    let trx_dir = f._root.path().join("sync/v1/trx");
+    let names: Vec<String> = std::fs::read_dir(&trx_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.json".to_string()], "unexpected leftover files: {names:?}");
+
+    // Verify recursive=1 aggregates nested directory sizes accurately in a single pass.
+    let list_j = body_json(
+        f.app
+            .clone()
+            .oneshot(req("GET", "/api/list?path=sync&recursive=1"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let entries = list_j["entries"].as_array().unwrap();
+    let v1 = entries.iter().find(|e| e["path"] == "sync/v1").unwrap();
+    let trx = entries.iter().find(|e| e["path"] == "sync/v1/trx").unwrap();
+    assert_eq!(trx["size"], payload.len() as u64);
+    assert_eq!(trx["item_count"], 1);
+    assert_eq!(v1["size"], (payload.len() + 5) as u64);
+    assert_eq!(v1["item_count"], 2);
+}
+
+#[tokio::test]
+async fn help_exposes_agent_recipes_and_xfer_tool_script() {
+    let f = fixture();
+    let help = body_json(f.app.clone().oneshot(req("GET", "/api/help")).await.unwrap()).await;
+    assert_eq!(help["tools"]["xfer_cli"]["path"], "/api/tools/xfer.py");
+    assert!(help["recipes"]["large_file_download"].is_object());
+    assert!(help["recipes"]["large_file_upload"].is_object());
+    assert!(help["recipes"]["small_file_sync"].is_object());
+
+    let tool = f.app.clone().oneshot(req("GET", "/api/tools/xfer.py")).await.unwrap();
+    assert_eq!(tool.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(tool).await.to_vec()).unwrap();
+    assert!(body.contains("ostore-xfer.py"));
+    assert!(body.contains("/api/uploads"));
+}

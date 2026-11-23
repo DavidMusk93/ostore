@@ -60,12 +60,17 @@ async fn entry(
     abs: &std::path::Path,
     meta: &std::fs::Metadata,
     checksums: bool,
+    compute_dir_size: bool,
 ) -> Result<Entry, ApiError> {
     let is_dir = meta.is_dir();
     let mtime: DateTime<Utc> = meta.modified().map(DateTime::<Utc>::from).unwrap_or_else(|_| Utc::now());
     let (size, item_count) = if is_dir {
-        let (bytes, count) = st.dir_size_cache.get_or_compute(abs).await;
-        (bytes, Some(count))
+        if compute_dir_size {
+            let (bytes, count) = st.dir_size_cache.get_or_compute(abs).await;
+            (bytes, Some(count))
+        } else {
+            (0, Some(0))
+        }
     } else {
         (meta.len(), None)
     };
@@ -133,15 +138,41 @@ pub async fn list(
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, child_abs, child_rel, m) in &dirs {
-            entries.push(entry(&st, child_rel.clone(), name.clone(), child_abs, m, checksums).await?);
+            entries.push(entry(&st, child_rel.clone(), name.clone(), child_abs, m, checksums, !recursive).await?);
         }
         for (name, child_abs, child_rel, m) in &files {
-            entries.push(entry(&st, child_rel.clone(), name.clone(), child_abs, m, checksums).await?);
+            entries.push(entry(&st, child_rel.clone(), name.clone(), child_abs, m, checksums, false).await?);
         }
         if recursive {
             // Push reversed so subdirectories are visited in name order.
             for (_, sub_abs, sub_rel, _) in dirs.into_iter().rev() {
                 stack.push((sub_abs, sub_rel));
+            }
+        }
+    }
+
+    // For recursive listings, aggregate directory sizes & item counts in a single
+    // in-memory pass over the already-visited files instead of re-walking the
+    // filesystem once per subdirectory.
+    if recursive {
+        let mut dir_totals: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
+        for e in &entries {
+            if e.kind == "file" {
+                let mut p = e.path.as_str();
+                while let Some((parent, _)) = p.rsplit_once('/') {
+                    let agg = dir_totals.entry(parent.to_string()).or_insert((0, 0));
+                    agg.0 = agg.0.saturating_add(e.size);
+                    agg.1 += 1;
+                    p = parent;
+                }
+            }
+        }
+        for e in &mut entries {
+            if e.kind == "dir" {
+                if let Some(&(bytes, count)) = dir_totals.get(&e.path) {
+                    e.size = bytes;
+                    e.item_count = Some(count);
+                }
             }
         }
     }
@@ -174,5 +205,5 @@ pub async fn stat(
     let (abs, rel) = paths::resolve(&st.root, &q.path)?;
     let meta = tokio::fs::metadata(&abs).await.map_err(|e| not_found_or_internal(e, &rel))?;
     let name = rel.rsplit('/').next().unwrap_or("").to_string();
-    entry(&st, rel, name, &abs, &meta, truthy(&q.checksums)).await.map(Json)
+    entry(&st, rel, name, &abs, &meta, truthy(&q.checksums), true).await.map(Json)
 }

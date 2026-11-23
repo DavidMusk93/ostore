@@ -73,6 +73,7 @@ async fn api_not_found() -> crate::error::ApiError {
 pub fn build_router(state: AppState) -> Router {
     let protected_api = Router::new()
         .route("/help", get(help::help))
+        .route("/tools/xfer.py", get(help::xfer_script))
         .route("/list", get(list::list))
         .route("/stat", get(list::stat))
         .route(

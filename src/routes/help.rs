@@ -1,7 +1,28 @@
-//! GET /api/help — machine-readable API listing for agent self-discovery.
+//! GET /api/help — machine-readable API listing & usage recipes for agent self-discovery.
+//! GET /api/tools/xfer.py — zero-dependency parallel resumable transfer CLI served directly by ostore.
 
 use axum::Json;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+
+const XFER_PY: &str = include_str!("../../scripts/ostore-xfer.py");
+
+/// `GET /api/tools/xfer.py` — serves the zero-dependency Python 3 parallel
+/// resumable download/upload CLI directly from the daemon so any agent can
+/// bootstrap fast transfers with a single `curl`.
+pub async fn xfer_script() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/x-python; charset=utf-8")),
+            (header::CONTENT_DISPOSITION, HeaderValue::from_static("inline; filename=\"ostore-xfer.py\"")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
+        ],
+        XFER_PY,
+    )
+        .into_response()
+}
 
 pub async fn help() -> Json<Value> {
     Json(json!({
@@ -10,12 +31,46 @@ pub async fn help() -> Json<Value> {
         "errors": {"shape": {"error": "human message", "code": "MACHINE_CODE"}},
         "events": ["object.created", "object.updated", "object.deleted", "object.moved", "object.mkdir"],
         "control_events": {"stream.reset": "SSE only: your cursor can't be honored (gap or lag) - re-list, then continue."},
+        "tools": {
+            "xfer_cli": {
+                "path": "/api/tools/xfer.py",
+                "runtime": "python3 (stdlib only, zero pip dependencies; supports --proxy socks5h://... via curl)",
+                "bootstrap": "curl -sfH 'Authorization: Bearer $OSTORE_TOKEN' \"$OSTORE_URL/api/tools/xfer.py\" -o /tmp/ostore-xfer.py && chmod +x /tmp/ostore-xfer.py",
+                "download_example": "OSTORE_URL=\"$OSTORE_URL\" OSTORE_TOKEN=\"$OSTORE_TOKEN\" python3 /tmp/ostore-xfer.py get <remote_path> <local_path> -j 6 -c 4M",
+                "upload_example": "OSTORE_URL=\"$OSTORE_URL\" OSTORE_TOKEN=\"$OSTORE_TOKEN\" python3 /tmp/ostore-xfer.py put <local_path> <remote_path> -j 4 -c 8M"
+            }
+        },
+        "recipes": {
+            "large_file_download": {
+                "when": "File >= 8 MiB or over high-latency / lossy links",
+                "recommended": "Use parallel HTTP Range chunks (4-6 streams, 4 MiB/chunk) with If-Range: <ETag> and per-chunk retries, or run /api/tools/xfer.py get. Single-stream resume also works via `curl -C -`.",
+                "steps": [
+                    "1. HEAD /api/files/{path} -> read Content-Length, ETag, Accept-Ranges: bytes, and optional X-Checksum-Sha256.",
+                    "2. Fetch chunks concurrently with `Range: bytes=start-end` and `If-Range: <ETag>` (206 Partial Content; if 200, object changed -> restart).",
+                    "3. Persist completed chunk indices locally so interrupted downloads resume only missing chunks; verify SHA-256 at the end."
+                ]
+            },
+            "large_file_upload": {
+                "when": "File >= 16 MiB or over slow / flaky links (avoids restarting full PUT on timeout)",
+                "recommended": "Use the resumable multipart API (/api/uploads) with 4 parallel 8 MiB parts, or run /api/tools/xfer.py put.",
+                "steps": [
+                    "1. POST /api/uploads {\"path\",\"size\",\"chunk_size\":8388608,\"sha256\"} -> save upload_id.",
+                    "2. PUT /api/uploads/{id}/parts/{1..N} concurrently with `X-Content-Sha256: <part_sha256>`. On disconnect, GET /api/uploads/{id} to skip already-uploaded parts.",
+                    "3. POST /api/uploads/{id}/complete {\"parts\":[1..N],\"sha256\":\"...\"} -> atomic commit + dedup + cluster replication."
+                ]
+            },
+            "small_file_sync": {
+                "when": "Syncing many small JSON/metadata objects",
+                "recommended": "Use POST /api/batch (up to 256 objects / 16 MiB per request) for writes and GET /api/events?prefix=<dir>/ for incremental watching instead of polling GET /api/list?recursive=1."
+            }
+        },
         "endpoints": [
             {"method": "GET", "path": "/healthz", "auth": false, "description": "Liveness probe."},
-            {"method": "GET", "path": "/api/help", "description": "This document."},
+            {"method": "GET", "path": "/api/help", "description": "This self-discovery document (endpoints, recipes, and built-in transfer CLI)."},
+            {"method": "GET", "path": "/api/tools/xfer.py", "description": "Zero-dependency Python 3 CLI for parallel resumable chunked downloads & multipart uploads (supports SOCKS5 proxy)."},
             {"method": "GET", "path": "/api/list", "params": {"path": "dir path (default root)", "recursive": "1/true to recurse", "checksums": "1/true to include sha256 for files"}, "description": "List a directory. Dirs first, then files, sorted by name."},
             {"method": "GET", "path": "/api/stat", "params": {"path": "object path", "checksums": "1/true to include sha256"}, "description": "Metadata for one object."},
-            {"method": "PUT", "path": "/api/files/{path}", "body": "raw bytes", "description": "Stream-upload to an exact path. Parents auto-created; overwrites. Returns {path,size,sha256}."},
+            {"method": "PUT", "path": "/api/files/{path}", "body": "raw bytes", "description": "Stream-upload to an exact path. Parents auto-created; overwrites. Returns {path,size,md5,sha256}."},
             {"method": "POST", "path": "/api/batch", "body": {"objects": "[{path, data_b64 (standard padded base64), content_type? (ignored)}]"}, "description": "Write up to 256 small objects (16 MiB decoded total) in one request, each with PUT semantics (atomic, one object.created/updated event per object, in order). Whole request validated first; 400 TOO_MANY_OBJECTS | BODY_TOO_LARGE | BAD_PATH | BAD_BASE64 | BAD_JSON writes nothing. Returns 200 {written:[{path,size,md5,sha256,created}], failed:[{path,error}]}; per-object I/O failures land in failed without aborting the rest."},
             {"method": "POST", "path": "/api/upload", "params": {"path": "target dir (default root)"}, "body": "multipart/form-data", "description": "Browser FormData upload; each file field's filename becomes the object name."},
             {"method": "POST", "path": "/api/uploads", "body": {"path": "target object path", "size": "optional expected total bytes", "chunk_size": "optional part size (default 8 MiB)", "sha256": "optional expected full sha256"}, "description": "Initiate a resumable multipart upload session. Persists across restarts under .ostore/uploads/."},

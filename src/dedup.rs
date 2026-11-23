@@ -182,7 +182,23 @@ impl DedupStore {
             Ok(m) if m.is_file() && m.len() == expected_size => m,
             _ => return Ok(None),
         };
+        // Fast path: if `abs` already points to the exact same inode as `cas_path`,
+        // POSIX `rename(tmp_link, abs)` would be a no-op that leaves `tmp_link` behind.
+        // Just discard `tmp` and refresh mtime.
+        #[cfg(unix)]
+        if let Ok(abs_meta) = tokio::fs::symlink_metadata(abs).await {
+            if abs_meta.is_file()
+                && abs_meta.dev() == cas_meta.dev()
+                && abs_meta.ino() == cas_meta.ino()
+            {
+                let _ = tokio::fs::remove_file(tmp).await;
+                touch_mtime(abs, SystemTime::now());
+                return Ok(Some(true));
+            }
+        }
+        #[cfg(not(unix))]
         let _ = cas_meta;
+
         let tmp_link = PathBuf::from(format!("{}.link", tmp.display()));
         match tokio::fs::hard_link(cas_path, &tmp_link).await {
             Ok(()) => {
@@ -190,6 +206,9 @@ impl DedupStore {
                     let _ = tokio::fs::remove_file(&tmp_link).await;
                     return Err(e);
                 }
+                // Belt-and-suspenders: if a concurrent writer linked `abs` to the same
+                // inode before our `rename`, POSIX `rename` is a no-op; unlink `tmp_link`.
+                let _ = tokio::fs::remove_file(&tmp_link).await;
                 let _ = tokio::fs::remove_file(tmp).await;
                 // Refresh mtime to now so incremental sync tools (e.g. `aws s3 sync`)
                 // never treat a newly uploaded deduplicated object as older than local.
