@@ -70,6 +70,13 @@ async fn main() {
             if thumbs > 0 {
                 tracing::info!(removed = thumbs, "swept stale thumbnails");
             }
+            let stale_uploads = ostore::routes::uploads::sweep_stale_uploads(
+                &root,
+                std::time::Duration::from_secs(7 * 86400),
+            );
+            if stale_uploads > 0 {
+                tracing::info!(removed = stale_uploads, "swept stale multipart uploads");
+            }
             ostore::sweep_stale_tmp(&root)
         }
     })

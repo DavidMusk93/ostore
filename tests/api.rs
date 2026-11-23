@@ -1464,3 +1464,216 @@ async fn dedup_scan_endpoint_reclaims_preexisting_duplicates() {
     assert_eq!(scan2["deduplicated"], 0);
     assert_eq!(scan2["already_linked"], 2);
 }
+
+#[tokio::test]
+async fn head_if_range_and_no_gzip_on_object_downloads() {
+    let f = fixture();
+    // Use compressible repetitive text so CompressionLayer would definitely
+    // gzip it if our predicate didn't protect object downloads.
+    let payload = "ostore-chunked-download-test-line-0123456789\n".repeat(200);
+    let data = payload.as_bytes();
+    let put_resp = put_file(&f.app, "dl/big.txt", data).await;
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json = body_json(put_resp).await;
+    let expected_sha = put_json["sha256"].as_str().unwrap().to_string();
+
+    // 1. HEAD returns metadata, exact Content-Length, strong ETag, Last-Modified, cached checksums, and empty body.
+    let head = f.app.clone().oneshot(req("HEAD", "/api/files/dl/big.txt")).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], data.len().to_string());
+    assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+    let etag = head.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "expected strong ETag, got {etag}");
+    let last_modified = head.headers()[header::LAST_MODIFIED].to_str().unwrap().to_string();
+    assert!(!last_modified.is_empty());
+    assert_eq!(head.headers()["x-checksum-sha256"].to_str().unwrap(), expected_sha);
+    assert!(body_bytes(head).await.is_empty());
+
+    // 2. GET with Accept-Encoding: gzip must NOT compress object downloads and must preserve Content-Length.
+    let r = Request::builder()
+        .uri("/api/files/dl/big.txt")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], data.len().to_string());
+    assert_eq!(body_bytes(resp).await, data);
+
+    // 3. Range + matching strong If-Range + Accept-Encoding: gzip -> 206 uncompressed with exact Content-Length.
+    let r = Request::builder()
+        .uri("/api/files/dl/big.txt")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::RANGE, "bytes=100-599")
+        .header(header::IF_RANGE, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], "500");
+    assert_eq!(body_bytes(resp).await, &data[100..=599]);
+
+    // 4. Range + matching Last-Modified in If-Range -> 206.
+    let r = Request::builder()
+        .uri("/api/files/dl/big.txt")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::RANGE, "bytes=0-31")
+        .header(header::IF_RANGE, &last_modified)
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body_bytes(resp).await, &data[0..=31]);
+
+    // 5. Range + weak ETag in If-Range -> 200 full body per RFC 9110 §13.1.5.
+    let r = Request::builder()
+        .uri("/api/files/dl/big.txt")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::RANGE, "bytes=0-31")
+        .header(header::IF_RANGE, format!("W/{etag}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, data);
+
+    // 6. Overwrite file, then send stale ETag in If-Range -> 200 full NEW body.
+    let updated = b"completely-new-content";
+    put_file(&f.app, "dl/big.txt", updated).await;
+    let r = Request::builder()
+        .uri("/api/files/dl/big.txt")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::RANGE, "bytes=0-5")
+        .header(header::IF_RANGE, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, &updated[..]);
+}
+
+#[tokio::test]
+async fn resumable_multipart_upload_flow() {
+    use sha2::{Digest, Sha256};
+
+    let f = fixture();
+    let p1 = b"first-part-payload-1111111111111111";
+    let p2 = b"second-part-payload-222222222222222";
+    let p3 = b"third-part-payload-3333";
+    let mut full = Vec::new();
+    full.extend_from_slice(p1);
+    full.extend_from_slice(p2);
+    full.extend_from_slice(p3);
+    let full_sha = hex::encode(Sha256::digest(&full));
+
+    // 1. Initiate session.
+    let init = f
+        .app
+        .clone()
+        .oneshot(req_json(
+            "POST",
+            "/api/uploads",
+            json!({
+                "path": "bundles/model.bin",
+                "size": full.len(),
+                "chunk_size": 65536,
+                "sha256": full_sha
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let init_j = body_json(init).await;
+    let upload_id = init_j["upload_id"].as_str().unwrap().to_string();
+
+    // 2. Bad X-Content-Sha256 is rejected with 400 CHECKSUM_MISMATCH.
+    let bad = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/uploads/{upload_id}/parts/1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("x-content-sha256", "0".repeat(64))
+        .body(Body::from(p1.to_vec()))
+        .unwrap();
+    let bad_resp = f.app.clone().oneshot(bad).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(bad_resp).await["code"], "CHECKSUM_MISMATCH");
+
+    // 3. Upload parts out of order (part 2, then part 1) with valid X-Content-Sha256.
+    for (num, bytes) in [(2u32, &p2[..]), (1u32, &p1[..])] {
+        let sha = hex::encode(Sha256::digest(bytes));
+        let r = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/uploads/{upload_id}/parts/{num}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header("x-content-sha256", sha)
+            .body(Body::from(bytes.to_vec()))
+            .unwrap();
+        let resp = f.app.clone().oneshot(r).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 4. Inspect session (resume query) shows sorted parts 1 and 2.
+    let st = body_json(
+        f.app
+            .clone()
+            .oneshot(req("GET", &format!("/api/uploads/{upload_id}")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let parts = st["uploaded_parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["part"], 1);
+    assert_eq!(parts[1]["part"], 2);
+    assert_eq!(st["uploaded_bytes"], (p1.len() + p2.len()) as u64);
+
+    // 5. Upload final part 3 and complete.
+    let r3 = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/uploads/{upload_id}/parts/3"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::from(p3.to_vec()))
+        .unwrap();
+    assert_eq!(f.app.clone().oneshot(r3).await.unwrap().status(), StatusCode::OK);
+
+    let comp = f
+        .app
+        .clone()
+        .oneshot(req("POST", &format!("/api/uploads/{upload_id}/complete")))
+        .await
+        .unwrap();
+    assert_eq!(comp.status(), StatusCode::OK);
+    let comp_j = body_json(comp).await;
+    assert_eq!(comp_j["path"], "bundles/model.bin");
+    assert_eq!(comp_j["size"], full.len() as u64);
+    assert_eq!(comp_j["sha256"], full_sha);
+    assert_eq!(comp_j["parts"], 3);
+
+    // 6. Assembled object is readable and matches byte-for-byte.
+    let dl = f.app.clone().oneshot(req("GET", "/api/files/bundles/model.bin")).await.unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(body_bytes(dl).await, full);
+
+    // 7. Session directory was cleaned up.
+    let gone = f.app.clone().oneshot(req("GET", &format!("/api/uploads/{upload_id}"))).await.unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    // 8. Abort flow.
+    let init2 = body_json(
+        f.app
+            .clone()
+            .oneshot(req_json("POST", "/api/uploads", json!({ "path": "bundles/abort.bin" })))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id2 = init2["upload_id"].as_str().unwrap();
+    let del = f.app.clone().oneshot(req("DELETE", &format!("/api/uploads/{id2}"))).await.unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    let gone2 = f.app.clone().oneshot(req("GET", &format!("/api/uploads/{id2}"))).await.unwrap();
+    assert_eq!(gone2.status(), StatusCode::NOT_FOUND);
+}

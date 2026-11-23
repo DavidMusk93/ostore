@@ -108,6 +108,18 @@ impl ChecksumCache {
         })
     }
 
+    /// Return cached `(md5, sha256)` only if `(size, mtime)` still match (zero disk I/O).
+    pub async fn get_cached_both(&self, abs: &Path, size: u64, mtime: u128) -> Option<(String, String)> {
+        let lock = self.cache.read().await;
+        lock.get(abs).and_then(|(c_size, c_mtime, md5, sha)| {
+            if *c_size == size && *c_mtime == mtime && !sha.is_empty() {
+                Some((md5.clone(), sha.clone()))
+            } else {
+                None
+            }
+        })
+    }
+
     pub async fn invalidate(&self, abs: &Path) {
         let mut lock = self.cache.write().await;
         lock.remove(abs);

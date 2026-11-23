@@ -180,7 +180,12 @@ async fn object_get(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    let parsed = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let effective_range = match (range_hdr, headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok())) {
+        (Some(_), Some(ir)) if !range::if_range_matches(ir, &etag, &last_modified) => None,
+        (r, _) => r,
+    };
+    let parsed = match effective_range {
         None => Ok(None),
         Some(h) => range::parse_range(h, size),
     };
@@ -224,7 +229,7 @@ async fn object_get(
         return xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string(), uri.path());
     }
     let metrics = st.metrics.clone();
-    let stream = ReaderStream::with_capacity(file.take(len), 256 * 1024).inspect(move |r| {
+    let stream = ReaderStream::with_capacity(file.take(len), 512 * 1024).inspect(move |r| {
         if let Ok(b) = r {
             metrics.s3_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
         }

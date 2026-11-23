@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use md5::Md5;
@@ -90,15 +90,16 @@ where
     }
 }
 
-/// Weak validator from size + mtime (no content hashing on the hot path).
-fn etag_of(meta: &std::fs::Metadata) -> String {
+/// Strong validator from size + mtime (no content hashing on the hot path).
+/// Matches the S3 surface's `strong_etag` and enables RFC 9110 `If-Range`.
+fn etag_of(meta: &std::fs::Metadata) -> (String, u128) {
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("W/\"{:x}-{:x}\"", meta.len(), mtime)
+    (format!("\"{:x}-{:x}\"", meta.len(), mtime), mtime)
 }
 
 /// Result of [`write_object`]: `(size, md5_hex, sha256_hex, existed_before)`.
@@ -213,32 +214,53 @@ pub struct FileGetQuery {
     attachment: Option<String>,
 }
 
-/// GET /api/files/{*path} — download, with single-range support.
+/// GET|HEAD /api/files/{*path} — download or metadata probe, with Range + If-Range support.
 pub async fn get_file(
     State(st): State<AppState>,
     Path(path): Path<String>,
     Query(q): Query<FileGetQuery>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let start_instant = std::time::Instant::now();
+    let head_only = method == Method::HEAD;
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
     let meta = tokio::fs::metadata(&abs).await.map_err(|e| io_err(e, &rel))?;
     if meta.is_dir() {
         return Err(ApiError::bad_request("IS_A_DIR", format!("{rel} is a directory")));
     }
     let size = meta.len();
-    let etag = etag_of(&meta);
+    let (etag, mtime_nanos) = etag_of(&meta);
+    let last_modified = crate::s3::http_date(meta.modified().ok());
     let not_modified = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+        .is_some_and(|v| {
+            v.split(',').any(|t| {
+                let t = t.trim();
+                t == etag || t == "*" || t.trim_start_matches("W/") == etag
+            })
+        });
     if not_modified {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, hv(etag))]).into_response());
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, hv(etag)),
+                (header::LAST_MODIFIED, hv(last_modified)),
+            ],
+        )
+            .into_response());
     }
     let fast_ct = crate::content_type::detect_content_type_from_path(&abs);
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    // RFC 9110 §13.1.5: if If-Range is present and does not match the current
+    // representation, ignore Range and serve the full object (200 OK).
+    let effective_range = match (range_hdr, headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok())) {
+        (Some(_), Some(ir)) if !range::if_range_matches(ir, &etag, &last_modified) => None,
+        (r, _) => r,
+    };
 
-    let parsed = match range_hdr {
+    let parsed = match effective_range {
         None => None,
         Some(h) => match range::parse_range(h, size) {
             Ok(r) => r,
@@ -260,6 +282,48 @@ pub async fn get_file(
         Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
         None => (StatusCode::OK, 0, size),
     };
+
+    let cached_checksums = st.checksum_cache.get_cached_both(&abs, size, mtime_nanos).await;
+
+    let filename = abs.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let disp_type = if truthy(&q.download) || truthy(&q.attachment) {
+        "attachment"
+    } else {
+        "inline"
+    };
+    let encoded_fn = urlencoding::encode(filename);
+    let ascii_fallback = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>();
+    let disposition = format!(
+        "{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_fn}"
+    );
+
+    if head_only {
+        let server_time_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+        let timing_hdr = format!("total;dur={server_time_ms:.2}");
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, hv(fast_ct))
+            .header(header::CONTENT_DISPOSITION, hv(disposition))
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, hv(etag))
+            .header(header::LAST_MODIFIED, hv(last_modified))
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .header("Server-Timing", timing_hdr);
+        if let Some((md5, sha256)) = cached_checksums {
+            builder = builder
+                .header("X-Checksum-Md5", hv(md5))
+                .header("X-Checksum-Sha256", hv(sha256));
+        }
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(header::CONTENT_RANGE, hv(format!("bytes {}-{}/{}", start, start + len - 1, size)));
+        }
+        return builder.body(Body::empty()).map_err(ApiError::internal);
+    }
+
     let mut file = tokio::fs::File::open(&abs).await.map_err(ApiError::internal)?;
 
     // If MIME couldn't be detected purely from path, peek first 512 bytes for content sniffing.
@@ -281,7 +345,7 @@ pub async fn get_file(
         file.seek(std::io::SeekFrom::Start(start)).await.map_err(ApiError::internal)?;
     }
     let metrics = st.metrics.clone();
-    let stream = ReaderStream::with_capacity(file.take(len), 256 * 1024).inspect(move |r| {
+    let stream = ReaderStream::with_capacity(file.take(len), 512 * 1024).inspect(move |r| {
         if let Ok(b) = r {
             metrics.download_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
         }
@@ -290,21 +354,6 @@ pub async fn get_file(
     let server_time_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
     let timing_hdr = format!("total;dur={server_time_ms:.2}");
 
-    let filename = abs.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let disp_type = if truthy(&q.download) || truthy(&q.attachment) {
-        "attachment"
-    } else {
-        "inline"
-    };
-    let encoded_fn = urlencoding::encode(filename);
-    let ascii_fallback = filename
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-        .collect::<String>();
-    let disposition = format!(
-        "{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_fn}"
-    );
-
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, hv(content_type))
@@ -312,8 +361,14 @@ pub async fn get_file(
         .header(header::CONTENT_LENGTH, len.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ETAG, hv(etag))
+        .header(header::LAST_MODIFIED, hv(last_modified))
         .header(header::CACHE_CONTROL, "private, no-cache")
         .header("Server-Timing", timing_hdr);
+    if let Some((md5, sha256)) = cached_checksums {
+        builder = builder
+            .header("X-Checksum-Md5", hv(md5))
+            .header("X-Checksum-Sha256", hv(sha256));
+    }
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(header::CONTENT_RANGE, hv(format!("bytes {}-{}/{}", start, start + len - 1, size)));
     }

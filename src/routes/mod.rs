@@ -10,14 +10,17 @@ pub mod files;
 pub mod help;
 pub mod list;
 pub mod thumb;
+pub mod uploads;
 pub mod webhooks;
 
 use axum::extract::DefaultBodyLimit;
+use axum::http::{Response as HttpResponse, StatusCode, header};
 use axum::middleware;
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::DefaultPredicate;
+use tower_http::compression::{CompressionLayer, Predicate};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -25,6 +28,35 @@ use crate::AppState;
 use crate::auth;
 use crate::metrics;
 use crate::s3;
+
+/// Compression predicate that preserves exact `Content-Length` and byte offsets
+/// on object downloads (`GET /api/files/*`, S3 `GET /{bucket}/{key}`), partial
+/// responses (`206`), SSE streams, and streaming tar archives.
+#[derive(Clone, Default)]
+struct ApiCompressionPredicate {
+    inner: DefaultPredicate,
+}
+
+impl Predicate for ApiCompressionPredicate {
+    fn should_compress<B: axum::body::HttpBody>(&self, response: &HttpResponse<B>) -> bool {
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            return false;
+        }
+        if response.headers().contains_key(header::ACCEPT_RANGES) {
+            return false;
+        }
+        if let Some(ct) = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if ct.starts_with("text/event-stream") || ct.starts_with("application/x-tar") {
+                return false;
+            }
+        }
+        self.inner.should_compress(response)
+    }
+}
 
 /// Fallback for unknown paths under `/api`.
 ///
@@ -45,8 +77,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/stat", get(list::stat))
         .route(
             "/files/{*path}",
-            put(files::put_file).get(files::get_file).delete(files::delete_file),
+            put(files::put_file)
+                .get(files::get_file)
+                .head(files::get_file)
+                .delete(files::delete_file),
         )
+        // Resumable chunked / multipart uploads (parts have no 2 MB cap).
+        .route("/uploads", post(uploads::init_upload))
+        .route("/uploads/{id}", get(uploads::get_upload).delete(uploads::abort_upload))
+        .route(
+            "/uploads/{id}/parts/{part}",
+            put(uploads::put_part).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/uploads/{id}/complete", post(uploads::complete_upload))
         // Multipart is the browser upload path for multi-GB videos; axum's
         // default 2 MB extractor limit would reject them.
         .route("/thumb/{*path}", get(thumb::thumb))
@@ -101,7 +144,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/ostore/api", api)
         // S3 read surface (`/{bucket}/{key}`): static routes above win.
         .merge(s3::router())
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(ApiCompressionPredicate::default()))
         .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())

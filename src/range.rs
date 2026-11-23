@@ -45,6 +45,27 @@ pub fn parse_range(header: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     }
 }
 
+/// Evaluate RFC 9110 §13.1.5 `If-Range` against the current strong `etag`
+/// and `last_modified` HTTP-date.
+///
+/// Returns `true` when the `Range` header may be honored (206), or `false`
+/// when the client must receive the full representation (200).
+pub fn if_range_matches(if_range: &str, etag: &str, last_modified: &str) -> bool {
+    let h = if_range.trim();
+    if h.is_empty() {
+        return false;
+    }
+    // Weak entity-tags are explicitly forbidden in If-Range (RFC 9110 §13.1.5).
+    if h.starts_with("W/") || h.starts_with("w/") {
+        return false;
+    }
+    if h.starts_with('"') {
+        h == etag
+    } else {
+        !last_modified.is_empty() && h == last_modified
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +129,18 @@ mod tests {
     #[test]
     fn extra_ranges_are_ignored() {
         assert_eq!(parse_range("bytes=0-9,20-29", 1000), Ok(Some((0, 9))));
+    }
+
+    #[test]
+    fn if_range_strong_etag_and_date() {
+        let etag = "\"a-123\"";
+        let lm = "Mon, 23 Nov 2026 09:00:00 GMT";
+        assert!(if_range_matches(etag, etag, lm));
+        assert!(if_range_matches(" \"a-123\" ", etag, lm));
+        assert!(!if_range_matches("\"a-999\"", etag, lm));
+        assert!(!if_range_matches("W/\"a-123\"", etag, lm));
+        assert!(if_range_matches(lm, etag, lm));
+        assert!(!if_range_matches("Sun, 22 Nov 2026 09:00:00 GMT", etag, lm));
+        assert!(!if_range_matches("", etag, lm));
     }
 }

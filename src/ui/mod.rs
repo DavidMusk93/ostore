@@ -2232,6 +2232,17 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     <span id="toastMsg">Action completed</span>
   </div>
 
+  <!-- Floating Resumable Chunked Download Dock -->
+  <div id="downloadDock" style="display:none; position:fixed; right:20px; bottom:20px; z-index:950; width:min(360px, calc(100vw - 32px)); background:rgba(255,255,255,0.96); backdrop-filter:blur(16px); border:1px solid var(--card-border); border-radius:14px; box-shadow:0 12px 36px rgba(0,0,0,0.14); padding:12px 14px; font-size:0.8rem;">
+    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+      <strong style="font-size:0.82rem; display:flex; align-items:center; gap:6px;">
+        <span>⚡</span><span>Resumable Downloads</span>
+      </strong>
+      <button class="icon-btn" style="width:24px; height:24px;" title="Clear completed" onclick="clearFinishedDownloads()">✕</button>
+    </div>
+    <div id="downloadDockList" style="display:flex; flex-direction:column; gap:8px; max-height:260px; overflow-y:auto;"></div>
+  </div>
+
   <script>
     // State Architecture
     let currentPath = '';
@@ -3883,7 +3894,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
             <button class="icon-btn" title="Sync file to cluster nodes" onclick="openItemSync('${escapeJs(item.path)}', false, event)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
             </button>
-            <a class="icon-btn" href="${dlUrl}?download=1" download="${escapeHtml(item.name)}" title="Download">
+            <a class="icon-btn" href="${dlUrl}?download=1" download="${escapeHtml(item.name)}" title="${(item.size || 0) >= 4 * 1024 * 1024 ? 'Resumable Chunked Download (Shift+Click for direct)' : 'Download'}" onclick="handleFileDownload(event, '${escapeJs(item.path)}', '${escapeJs(item.name)}', ${item.size || 0})">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             </a>
             <button class="icon-btn" title="Copy Direct URL" onclick="copyURL('${dlUrl}')">
@@ -4423,9 +4434,12 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
             <div style="font-size: 0.82rem; color: var(--ink-secondary); line-height: 1.5; margin-bottom: 24px;">
               Direct inline preview is not supported for ${fileInfo.tag} binary objects. You can download the file or copy its link.
             </div>
-            <div style="display: flex; gap: 10px;">
-              <a href="${url}" download="${escapeHtml(filename)}" class="btn-primary" style="text-decoration:none; display:inline-flex; align-items:center; gap:6px;">
-                Download Object (${formatBytes(size)})
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;">
+              <button class="btn-primary" style="display:inline-flex; align-items:center; gap:6px;" onclick="startChunkedDownload('${escapeJs(path)}', '${escapeJs(filename)}', ${size || 0})">
+                ⚡ Fast Resumable Download (${formatBytes(size)})
+              </button>
+              <a href="${url}&download=1" download="${escapeHtml(filename)}" class="btn-secondary" style="text-decoration:none; display:inline-flex; align-items:center; gap:6px;">
+                Direct Link
               </a>
               <button class="btn-secondary" onclick="copyURL('${url}')">Copy Link</button>
             </div>
@@ -5097,6 +5111,282 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         if (cancelBtn) cancelBtn.style.display = 'none';
         if (liveContainer) liveContainer.style.display = 'none';
         showToast('Sync error: ' + e);
+      }
+    }
+
+    // =========================================================================
+    // Resumable Multi-Stream Chunked Download Manager
+    // =========================================================================
+    const CHUNKED_DL_THRESHOLD = 4 * 1024 * 1024; // 4 MiB
+    const CHUNKED_DL_SIZE = 4 * 1024 * 1024;      // 4 MiB per chunk
+    const CHUNKED_DL_CONCURRENCY = 4;
+    const CHUNKED_DL_MAX_RETRIES = 6;
+    const CHUNKED_DL_TIMEOUT_MS = 45000;
+    const CHUNKED_DL_BLOB_CAP = 512 * 1024 * 1024; // 512 MiB fallback cap without FS Access API
+    const downloadJobs = new Map();
+    let dlJobSeq = 1;
+
+    function handleFileDownload(ev, path, filename, size) {
+      if (ev.shiftKey || !size || size < CHUNKED_DL_THRESHOLD) {
+        return true; // fall through to native <a download>
+      }
+      ev.preventDefault();
+      startChunkedDownload(path, filename, size);
+      return false;
+    }
+
+    function renderDownloadDock() {
+      const dock = document.getElementById('downloadDock');
+      const list = document.getElementById('downloadDockList');
+      if (!dock || !list) return;
+      if (downloadJobs.size === 0) {
+        dock.style.display = 'none';
+        return;
+      }
+      dock.style.display = 'block';
+      let html = '';
+      for (const job of downloadJobs.values()) {
+        const pct = job.total > 0 ? Math.min(100, (job.doneBytes / job.total) * 100) : 0;
+        const speedStr = job.state === 'running' && job.speedBps > 0 ? `${formatBytes(job.speedBps)}/s` : '';
+        const statusColor = job.state === 'done' ? '#34C759' : (job.state === 'error' ? '#FF3B30' : 'var(--accent)');
+        const statusLabel = job.state === 'done'
+          ? 'Completed'
+          : (job.state === 'paused' ? 'Paused' : (job.state === 'error' ? (job.error || 'Failed') : `${job.doneChunks}/${job.numChunks} chunks · ${speedStr}`));
+        let btns = '';
+        if (job.state === 'running') {
+          btns = `<button class="btn" style="height:22px; padding:0 8px; font-size:0.7rem;" onclick="pauseDownloadJob(${job.id})">Pause</button>`;
+        } else if (job.state === 'paused' || job.state === 'error') {
+          btns = `<button class="btn btn-primary" style="height:22px; padding:0 8px; font-size:0.7rem;" onclick="resumeDownloadJob(${job.id})">Resume</button>`;
+        }
+        if (job.state !== 'done') {
+          btns += `<button class="btn" style="height:22px; padding:0 8px; font-size:0.7rem; margin-left:4px;" onclick="cancelDownloadJob(${job.id})">Cancel</button>`;
+        }
+        html += `
+          <div style="border:1px solid var(--card-border); border-radius:10px; padding:8px 10px; background:var(--surface);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+              <span style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</span>
+              <span style="font-family:var(--font-mono); font-size:0.72rem; color:var(--ink-secondary); flex-shrink:0;">${pct.toFixed(1)}%</span>
+            </div>
+            <div style="height:5px; background:rgba(0,0,0,0.08); border-radius:999px; overflow:hidden; margin-bottom:6px;">
+              <div style="height:100%; width:${pct.toFixed(1)}%; background:${statusColor}; transition:width 0.15s ease;"></div>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:0.72rem; color:var(--ink-secondary);">
+              <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(statusLabel)}</span>
+              <div style="flex-shrink:0;">${btns}</div>
+            </div>
+          </div>
+        `;
+      }
+      list.innerHTML = html;
+    }
+
+    function clearFinishedDownloads() {
+      for (const [id, job] of downloadJobs.entries()) {
+        if (job.state === 'done' || job.state === 'error') {
+          downloadJobs.delete(id);
+        }
+      }
+      renderDownloadDock();
+    }
+
+    async function startChunkedDownload(path, filename, sizeHint) {
+      try {
+        const encPath = encodeURI(path);
+        const headResp = await api(`/api/files/${encPath}`, { method: 'HEAD' });
+        if (!headResp.ok) {
+          showToast(`Download failed: HTTP ${headResp.status}`);
+          return;
+        }
+        const total = parseInt(headResp.headers.get('Content-Length') || String(sizeHint || 0), 10);
+        const etag = headResp.headers.get('ETag') || '';
+        const acceptRanges = (headResp.headers.get('Accept-Ranges') || '').toLowerCase();
+
+        if (!total || acceptRanges !== 'bytes') {
+          window.location.href = `${API_BASE}/api/files/${encPath}?token=${encodeURIComponent(sessionToken)}&download=1`;
+          return;
+        }
+
+        let writable = null;
+        if (typeof window.showSaveFilePicker === 'function') {
+          try {
+            const handle = await window.showSaveFilePicker({ suggestedName: filename });
+            writable = await handle.createWritable();
+          } catch (pickerErr) {
+            if (pickerErr && pickerErr.name === 'AbortError') return;
+            writable = null;
+          }
+        }
+
+        if (!writable && total > CHUNKED_DL_BLOB_CAP) {
+          showToast('Large file (>512 MiB): starting direct browser download (or use scripts/ostore-xfer.py for resumable CLI)');
+          window.location.href = `${API_BASE}/api/files/${encPath}?token=${encodeURIComponent(sessionToken)}&download=1`;
+          return;
+        }
+
+        const numChunks = Math.ceil(total / CHUNKED_DL_SIZE);
+        const job = {
+          id: dlJobSeq++,
+          path,
+          encPath,
+          filename,
+          total,
+          etag,
+          numChunks,
+          doneChunks: 0,
+          doneBytes: 0,
+          speedBps: 0,
+          startedAt: Date.now(),
+          sessionBytes: 0,
+          state: 'running',
+          error: '',
+          writable,
+          buffers: writable ? null : new Array(numChunks),
+          completed: new Uint8Array(numChunks),
+          controllers: new Set(),
+        };
+        downloadJobs.set(job.id, job);
+        renderDownloadDock();
+        runDownloadJob(job);
+      } catch (e) {
+        showToast('Download error: ' + e);
+      }
+    }
+
+    function pauseDownloadJob(id) {
+      const job = downloadJobs.get(id);
+      if (!job || job.state !== 'running') return;
+      job.state = 'paused';
+      for (const c of job.controllers) c.abort();
+      job.controllers.clear();
+      renderDownloadDock();
+    }
+
+    function resumeDownloadJob(id) {
+      const job = downloadJobs.get(id);
+      if (!job || (job.state !== 'paused' && job.state !== 'error')) return;
+      job.state = 'running';
+      job.error = '';
+      job.startedAt = Date.now();
+      job.sessionBytes = 0;
+      renderDownloadDock();
+      runDownloadJob(job);
+    }
+
+    async function cancelDownloadJob(id) {
+      const job = downloadJobs.get(id);
+      if (!job) return;
+      job.state = 'cancelled';
+      for (const c of job.controllers) c.abort();
+      job.controllers.clear();
+      if (job.writable) {
+        try { await job.writable.abort(); } catch (_) {}
+      }
+      job.buffers = null;
+      downloadJobs.delete(id);
+      renderDownloadDock();
+    }
+
+    async function runDownloadJob(job) {
+      const pending = [];
+      for (let i = 0; i < job.numChunks; i++) {
+        if (!job.completed[i]) pending.push(i);
+      }
+      let cursor = 0;
+
+      const fetchOneChunk = async (idx) => {
+        const start = idx * CHUNKED_DL_SIZE;
+        const end = Math.min(job.total - 1, start + CHUNKED_DL_SIZE - 1);
+        const expectedLen = end - start + 1;
+        for (let attempt = 1; attempt <= CHUNKED_DL_MAX_RETRIES; attempt++) {
+          if (job.state !== 'running') return;
+          const ac = new AbortController();
+          job.controllers.add(ac);
+          const timer = setTimeout(() => ac.abort(), CHUNKED_DL_TIMEOUT_MS);
+          try {
+            const headers = { 'Range': `bytes=${start}-${end}` };
+            if (job.etag) headers['If-Range'] = job.etag;
+            const resp = await api(`/api/files/${job.encPath}`, { headers, signal: ac.signal });
+            if (resp.status === 200 && job.etag) {
+              throw new Error('File changed on server during download');
+            }
+            if (resp.status !== 206) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength !== expectedLen) {
+              throw new Error(`Short chunk (${buf.byteLength}/${expectedLen})`);
+            }
+            if (job.state !== 'running') return;
+            if (job.writable) {
+              await job.writable.write({ type: 'write', position: start, data: buf });
+            } else {
+              job.buffers[idx] = buf;
+            }
+            job.completed[idx] = 1;
+            job.doneChunks += 1;
+            job.doneBytes += expectedLen;
+            job.sessionBytes += expectedLen;
+            const elapsedSec = Math.max((Date.now() - job.startedAt) / 1000, 0.1);
+            job.speedBps = job.sessionBytes / elapsedSec;
+            renderDownloadDock();
+            return;
+          } catch (err) {
+            if (job.state !== 'running') return;
+            if (attempt === CHUNKED_DL_MAX_RETRIES) {
+              throw err;
+            }
+            await new Promise(r => setTimeout(r, Math.min(8000, 400 * Math.pow(2, attempt - 1))));
+          } finally {
+            clearTimeout(timer);
+            job.controllers.delete(ac);
+          }
+        }
+      };
+
+      const worker = async () => {
+        while (job.state === 'running') {
+          const pos = cursor++;
+          if (pos >= pending.length) break;
+          await fetchOneChunk(pending[pos]);
+        }
+      };
+
+      try {
+        const workers = [];
+        for (let w = 0; w < Math.min(CHUNKED_DL_CONCURRENCY, pending.length); w++) {
+          workers.push(worker());
+        }
+        await Promise.all(workers);
+        if (job.state !== 'running') return;
+
+        if (job.doneChunks === job.numChunks) {
+          if (job.writable) {
+            await job.writable.close();
+          } else {
+            const blob = new Blob(job.buffers, { type: 'application/octet-stream' });
+            job.buffers = null;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = job.filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+          }
+          job.state = 'done';
+          renderDownloadDock();
+          showToast(`Downloaded ${job.filename} (${formatBytes(job.total)})`);
+        }
+      } catch (e) {
+        if (job.state === 'running') {
+          job.state = 'error';
+          job.error = (e && e.message) ? e.message : String(e);
+          for (const c of job.controllers) c.abort();
+          job.controllers.clear();
+          renderDownloadDock();
+          showToast(`Download paused on error (click Resume): ${job.error}`);
+        }
       }
     }
 

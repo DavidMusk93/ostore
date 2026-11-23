@@ -85,8 +85,13 @@ are rejected with `400 BAD_PATH`.
 | GET | `/api/stat?path=&checksums=` | Metadata for one object. |
 | PUT | `/api/files/{path}` | Raw-body streaming upload to an exact path. |
 | POST | `/api/upload?path=<dir>` | multipart/form-data upload (browser FormData). |
+| POST | `/api/uploads` | Initiate a resumable multipart upload session (`{"path","size"?,"chunk_size"?,"sha256"?}`). |
+| GET | `/api/uploads/{id}` | Inspect a multipart upload session and its uploaded parts (for resume). |
+| PUT | `/api/uploads/{id}/parts/{part}` | Upload a 1-based part (idempotent, parallel-safe, optional `X-Content-Sha256`). |
+| POST | `/api/uploads/{id}/complete` | Atomically assemble uploaded parts into the target object. |
+| DELETE | `/api/uploads/{id}` | Abort a multipart upload session and clean up temporary parts. |
 | POST | `/api/batch` | `{"objects":[{"path","data_b64","content_type"?}]}` — write ≤256 small objects (≤16 MiB decoded) in one request (see [Batch writes](#batch-writes)). |
-| GET | `/api/files/{path}` | Download; supports `Range`. |
+| GET/HEAD | `/api/files/{path}` | Download or metadata probe; supports `Range`, `If-Range`, strong `ETag`, `Last-Modified`, and cached `X-Checksum-Sha256`/`Md5`. Never gzip-compressed so `Content-Length` is always exact. |
 | GET | `/api/thumb/{path}?w=` | JPEG thumbnail of an image (see [Thumbnails](#thumbnails)). |
 | DELETE | `/api/files/{path}?recursive=` | Delete file, or dir if empty (or `recursive=1`). |
 | POST | `/api/mkdir` | `{"path"}` — mkdir -p, idempotent. |
@@ -128,8 +133,14 @@ curl -H "$AUTH" "$T/api/stat?path=videos/2026/video.mp4&checksums=1"
 
 # Download, full or ranged (206 + Content-Range; 416 + 'Content-Range: bytes */SIZE' if invalid)
 curl -H "$AUTH" -o video.mp4 "$T/api/files/videos/2026/video.mp4"
+curl -H "$AUTH" -C - -o video.mp4 "$T/api/files/videos/2026/video.mp4"
 curl -H "$AUTH" -H "Range: bytes=0-1048575" -o part.bin "$T/api/files/videos/2026/video.mp4"
 curl -H "$AUTH" -H "Range: bytes=-1048576" -o tail.bin "$T/api/files/videos/2026/video.mp4"
+
+# Resumable parallel chunked download & multipart upload (zero-dependency Python 3 CLI)
+OSTORE_URL="$T" OSTORE_TOKEN="change-me" ./scripts/ostore-xfer.py get videos/2026/video.mp4 ./video.mp4 -j 6 -c 4M
+OSTORE_URL="$T" OSTORE_TOKEN="change-me" ./scripts/ostore-xfer.py get videos/2026/video.mp4 ./video.mp4 --proxy socks5h://127.0.0.1:2080 -j 6
+OSTORE_URL="$T" OSTORE_TOKEN="change-me" ./scripts/ostore-xfer.py put ./bundle.tar bundles/bundle.tar -j 4 -c 8M
 
 # Multipart upload (browser FormData); any form field name works, each
 # field's filename (directory components stripped) becomes the object name.
