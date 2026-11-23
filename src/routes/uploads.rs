@@ -230,11 +230,8 @@ pub async fn put_part(
     let dir = session_dir(&st.root, &id)?;
     let _meta = load_meta(&dir, &id).await?;
 
-    let expected_sha = headers
-        .get("x-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let expected_len = crate::routes::files::parse_content_length(&headers)?;
+    let expected_sha = crate::routes::files::parse_expected_sha256(&headers)?;
 
     let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("part-{part:08}.tmp-{}-{seq}", std::process::id()));
@@ -254,6 +251,14 @@ pub async fn put_part(
             sha.update(&chunk);
             size += chunk.len() as u64;
             st.metrics.upload_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+        if let Some(want) = expected_len {
+            if size != want {
+                return Err(ApiError::bad_request(
+                    "INCOMPLETE_BODY",
+                    format!("part {part} received {size} bytes, expected Content-Length {want}"),
+                ));
+            }
         }
         writer.flush().await.map_err(ApiError::internal)?;
         writer.get_ref().sync_all().await.map_err(ApiError::internal)?;

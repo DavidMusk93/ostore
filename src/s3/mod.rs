@@ -275,10 +275,35 @@ async fn put_object(
             return xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string(), uri.path());
         }
     }
+    let expected_len = match crate::routes::files::parse_content_length(&headers) {
+        Ok(v) => v,
+        Err(e) => return xml_error(StatusCode::BAD_REQUEST, "InvalidRequest", &e.message, uri.path()),
+    };
+    let expected_sha = if declared == sigv4::UNSIGNED_PAYLOAD {
+        None
+    } else {
+        Some(declared.as_str())
+    };
     let existed = tokio::fs::metadata(&abs).await.is_ok();
     let stream = body.into_data_stream();
-    let (size, md5, sha256) = match stream_to_disk(&st, &abs, stream).await {
+    let (size, md5, sha256) = match stream_to_disk(&st, &abs, stream, expected_len, expected_sha).await {
         Ok(v) => v,
+        Err(e) if e.code == "CHECKSUM_MISMATCH" => {
+            return xml_error(
+                StatusCode::BAD_REQUEST,
+                "XAmzContentSHA256Mismatch",
+                "provided x-amz-content-sha256 does not match the body",
+                uri.path(),
+            );
+        }
+        Err(e) if e.code == "INCOMPLETE_BODY" => {
+            return xml_error(
+                StatusCode::BAD_REQUEST,
+                "IncompleteBody",
+                &e.message,
+                uri.path(),
+            );
+        }
         Err(e) => {
             return xml_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -288,16 +313,6 @@ async fn put_object(
             );
         }
     };
-    if declared != sigv4::UNSIGNED_PAYLOAD && declared != sha256 {
-        let _ = tokio::fs::remove_file(&abs).await;
-        st.dedup.maybe_gc_hash(&sha256).await;
-        return xml_error(
-            StatusCode::BAD_REQUEST,
-            "XAmzContentSHA256Mismatch",
-            "provided x-amz-content-sha256 does not match the body",
-            uri.path(),
-        );
-    }
 
     if let Ok(m) = tokio::fs::metadata(&abs).await {
         let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);

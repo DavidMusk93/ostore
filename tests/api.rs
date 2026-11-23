@@ -1729,3 +1729,94 @@ async fn help_exposes_agent_recipes_and_xfer_tool_script() {
     assert!(body.contains("ostore-xfer.py"));
     assert!(body.contains("/api/uploads"));
 }
+
+#[tokio::test]
+async fn put_rejects_truncated_body_and_checksum_mismatch_without_committing() {
+    use sha2::{Digest, Sha256};
+
+    let f = fixture();
+    // Seed an existing valid object to ensure failed overwrites never clobber it.
+    let original = b"valid-original-content";
+    let seed = put_file(&f.app, "safe/blob.bin", original).await;
+    assert_eq!(seed.status(), StatusCode::OK);
+
+    // 1. Interrupted/0-byte PUT with declared Content-Length: 8388608 -> 400 INCOMPLETE_BODY, never committed!
+    let r = Request::builder()
+        .method("PUT")
+        .uri("/api/files/safe/truncated.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_LENGTH, "8388608")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "INCOMPLETE_BODY");
+    // Must NOT exist on disk.
+    let stat = f.app.clone().oneshot(req("GET", "/api/stat?path=safe/truncated.bin")).await.unwrap();
+    assert_eq!(stat.status(), StatusCode::NOT_FOUND);
+
+    // 2. Truncated overwrite of existing file -> 400 INCOMPLETE_BODY, original object untouched!
+    let r = Request::builder()
+        .method("PUT")
+        .uri("/api/files/safe/blob.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_LENGTH, "100")
+        .body(Body::from(b"only-10-by".to_vec()))
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "INCOMPLETE_BODY");
+    let dl = f.app.clone().oneshot(req("GET", "/api/files/safe/blob.bin")).await.unwrap();
+    assert_eq!(body_bytes(dl).await, &original[..]);
+
+    // 3. PUT with wrong X-Content-Sha256 -> 400 CHECKSUM_MISMATCH, original untouched!
+    let r = Request::builder()
+        .method("PUT")
+        .uri("/api/files/safe/blob.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("x-content-sha256", "0".repeat(64))
+        .body(Body::from(b"new-bytes".to_vec()))
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "CHECKSUM_MISMATCH");
+    let dl = f.app.clone().oneshot(req("GET", "/api/files/safe/blob.bin")).await.unwrap();
+    assert_eq!(body_bytes(dl).await, &original[..]);
+
+    // 4. PUT with matching Content-Length + X-Content-Sha256 -> 200 OK.
+    let new_data = b"verified-payload";
+    let sha = hex::encode(Sha256::digest(new_data));
+    let r = Request::builder()
+        .method("PUT")
+        .uri("/api/files/safe/blob.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_LENGTH, new_data.len().to_string())
+        .header("x-content-sha256", &sha)
+        .body(Body::from(new_data.to_vec()))
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dl = f.app.clone().oneshot(req("GET", "/api/files/safe/blob.bin")).await.unwrap();
+    assert_eq!(body_bytes(dl).await, &new_data[..]);
+
+    // 5. Multipart part PUT with truncated Content-Length -> 400 INCOMPLETE_BODY.
+    let init = body_json(
+        f.app
+            .clone()
+            .oneshot(req_json("POST", "/api/uploads", json!({ "path": "safe/mp.bin" })))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let uid = init["upload_id"].as_str().unwrap();
+    let r = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/uploads/{uid}/parts/1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_LENGTH, "1024")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "INCOMPLETE_BODY");
+}

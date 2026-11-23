@@ -42,11 +42,56 @@ fn io_err(e: std::io::Error, not_found: &str) -> ApiError {
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Parse an optional `Content-Length` header into `Option<u64>`, rejecting malformed values.
+pub(crate) fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, ApiError> {
+    let Some(val) = headers.get(header::CONTENT_LENGTH) else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| ApiError::bad_request("INVALID_CONTENT_LENGTH", "non-ASCII Content-Length"))?
+        .trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let n = s
+        .parse::<u64>()
+        .map_err(|_| ApiError::bad_request("INVALID_CONTENT_LENGTH", format!("invalid Content-Length: {s}")))?;
+    Ok(Some(n))
+}
+
+/// Parse an optional `X-Content-Sha256` header into lowercase 64-char hex.
+pub(crate) fn parse_expected_sha256(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(val) = headers.get("x-content-sha256") else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| ApiError::bad_request("INVALID_SHA256", "non-ASCII X-Content-Sha256"))?
+        .trim()
+        .to_ascii_lowercase();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("INVALID_SHA256", "X-Content-Sha256 must be 64 hex characters"));
+    }
+    Ok(Some(s))
+}
+
 /// Write a byte stream to `abs` atomically via a unique sibling temp file
 /// (`<path>.ostore-tmp-<pid>-<seq>`, so concurrent uploads to one path never
 /// share a temp file), fsync'd before the rename so a committed object
-/// survives a crash. Returns `(size, md5_hex, sha256_hex)`.
-pub(crate) async fn stream_to_disk<S, E>(st: &AppState, abs: &std::path::Path, mut stream: S) -> Result<(u64, String, String), ApiError>
+/// survives a crash. When `expected_len` or `expected_sha256` is provided,
+/// verifies before committing so interrupted/truncated uploads NEVER commit a
+/// 0-byte or partial object. Returns `(size, md5_hex, sha256_hex)`.
+pub(crate) async fn stream_to_disk<S, E>(
+    st: &AppState,
+    abs: &std::path::Path,
+    mut stream: S,
+    expected_len: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<(u64, String, String), ApiError>
 where
     S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
@@ -68,9 +113,27 @@ where
             size += chunk.len() as u64;
             st.metrics.upload_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         }
+        if let Some(want) = expected_len {
+            if size != want {
+                return Err(ApiError::bad_request(
+                    "INCOMPLETE_BODY",
+                    format!("received {size} bytes, expected Content-Length {want}"),
+                ));
+            }
+        }
+        let md5_hex = hex::encode(md5_hasher.finalize());
+        let sha_hex = hex::encode(sha_hasher.finalize());
+        if let Some(want_sha) = expected_sha256 {
+            if sha_hex != want_sha {
+                return Err(ApiError::bad_request(
+                    "CHECKSUM_MISMATCH",
+                    format!("sha256 mismatch: expected {want_sha}, got {sha_hex}"),
+                ));
+            }
+        }
         file.flush().await.map_err(ApiError::internal)?;
         file.get_ref().sync_all().await.map_err(ApiError::internal)?;
-        Ok((size, hex::encode(md5_hasher.finalize()), hex::encode(sha_hasher.finalize())))
+        Ok((size, md5_hex, sha_hex))
     }
     .await;
     match written {
@@ -117,6 +180,21 @@ where
     S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
+    write_object_checked(st, abs, rel, stream, None, None).await
+}
+
+pub(crate) async fn write_object_checked<S, E>(
+    st: &AppState,
+    abs: &std::path::Path,
+    rel: &str,
+    stream: S,
+    expected_len: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<WriteOutcome, ApiError>
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
     if tokio::fs::metadata(abs).await.map(|m| m.is_dir()).unwrap_or(false) {
         return Err(ApiError::conflict("IS_A_DIR", format!("{rel} is a directory")));
     }
@@ -124,7 +202,7 @@ where
         tokio::fs::create_dir_all(parent).await.map_err(ApiError::internal)?;
     }
     let existed = tokio::fs::metadata(abs).await.is_ok();
-    let (size, md5, sha256) = stream_to_disk(st, abs, stream).await?;
+    let (size, md5, sha256) = stream_to_disk(st, abs, stream, expected_len, expected_sha256).await?;
     if let Ok(m) = tokio::fs::metadata(abs).await {
         let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
         st.checksum_cache.insert_both(abs, size, mtime, md5.clone(), sha256.clone()).await;
@@ -142,13 +220,26 @@ where
 }
 
 /// PUT /api/files/{*path} — raw-body streaming upload to an exact path.
+/// Enforces `Content-Length` (if present) and optional `X-Content-Sha256`
+/// before committing, so interrupted connections never commit 0-byte/truncated files.
 pub async fn put_file(
     State(st): State<AppState>,
     Path(path): Path<String>,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
-    let (size, md5, sha256, _) = write_object(&st, &abs, &rel, body.into_data_stream()).await?;
+    let expected_len = parse_content_length(&headers)?;
+    let expected_sha256 = parse_expected_sha256(&headers)?;
+    let (size, md5, sha256, _) = write_object_checked(
+        &st,
+        &abs,
+        &rel,
+        body.into_data_stream(),
+        expected_len,
+        expected_sha256.as_deref(),
+    )
+    .await?;
     Ok(Json(json!({ "path": rel, "size": size, "md5": md5, "sha256": sha256 })))
 }
 
@@ -191,7 +282,7 @@ pub async fn upload_multipart(
         }
         let existed = tokio::fs::metadata(&abs).await.is_ok();
         let stream = field.map(|r| r.map_err(|e| e.to_string()));
-        let (size, md5, sha256) = stream_to_disk(&st, &abs, stream).await?;
+        let (size, md5, sha256) = stream_to_disk(&st, &abs, stream, None, None).await?;
         if let Ok(m) = tokio::fs::metadata(&abs).await {
             let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
             st.checksum_cache.insert_both(&abs, size, mtime, md5.clone(), sha256.clone()).await;
