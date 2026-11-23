@@ -80,8 +80,9 @@ are rejected with `400 BAD_PATH`.
 |---|---|---|
 | GET | `/` / `/ostore` | Modern Web UI single-page frontend (embedded). |
 | GET | `/healthz` | Liveness probe (unauthenticated). |
-| GET | `/api/help` | Machine-readable listing of all endpoints, agent transfer recipes, and built-in CLI bootstrap. |
+| GET | `/api/help` | Machine-readable listing of all endpoints, `agent_protocol`, transfer recipes, and built-in CLI bootstrap. |
 | GET | `/api/tools/xfer.py` | Zero-dependency Python 3 parallel resumable download/upload CLI served directly by ostore. |
+| POST/GET | `/api/feedback` | Agent feedback loop: submit or list bugs, perf issues, feature gaps, and workarounds (`PATCH`/`DELETE /api/feedback/{id}`). |
 | GET | `/api/list?path=&recursive=&checksums=` | List a directory. |
 | GET | `/api/stat?path=&checksums=` | Metadata for one object. |
 | PUT | `/api/files/{path}` | Raw-body streaming upload to an exact path. |

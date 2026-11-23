@@ -237,6 +237,8 @@ pub struct AppState {
     pub sessions: Arc<auth_otp::SessionStore>,
     /// Content-addressed hardlink deduplication store (`.ostore/cas/`).
     pub dedup: Arc<dedup::DedupStore>,
+    /// Persistent agent feedback store (`.ostore/feedback.json`).
+    pub feedback: Arc<routes::feedback::FeedbackStore>,
 }
 
 impl AppState {
@@ -265,6 +267,7 @@ impl AppState {
         let totp = Arc::new(auth_otp::TotpAuth::load_or_generate(&root)?);
         let sessions = Arc::new(auth_otp::SessionStore::load_or_create(&root));
         let dedup = Arc::new(dedup::DedupStore::new(root.clone()));
+        let feedback = Arc::new(routes::feedback::FeedbackStore::load(&root));
         Ok(Self {
             webhooks: Arc::new(WebhookStore::load(&root, metrics.clone())),
             root,
@@ -282,6 +285,7 @@ impl AppState {
             totp,
             sessions,
             dedup,
+            feedback,
         })
     }
 

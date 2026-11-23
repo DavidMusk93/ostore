@@ -1820,3 +1820,76 @@ async fn put_rejects_truncated_body_and_checksum_mismatch_without_committing() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await["code"], "INCOMPLETE_BODY");
 }
+
+#[tokio::test]
+async fn agent_feedback_crud_persistence_and_error_help_header() {
+    let f = fixture();
+
+    // 1. Any API error advertises X-Ostore-Help: /api/help for agent self-discovery.
+    let err_resp = f.app.clone().oneshot(req("GET", "/api/stat?path=does-not-exist")).await.unwrap();
+    assert_eq!(err_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(err_resp.headers()["x-ostore-help"], "/api/help");
+
+    // 2. /api/help advertises agent_protocol and /api/feedback.
+    let help = body_json(f.app.clone().oneshot(req("GET", "/api/help")).await.unwrap()).await;
+    assert!(help["agent_protocol"]["rules"].as_array().unwrap().len() >= 3);
+
+    // 3. Submit feedback.
+    let created = f
+        .app
+        .clone()
+        .oneshot(req_json(
+            "POST",
+            "/api/feedback",
+            json!({
+                "agent": "personal-lm-sync",
+                "kind": "bug",
+                "severity": "high",
+                "endpoint": "PUT /api/files/{path}",
+                "title": "Interrupted PUT committed 0-byte file",
+                "detail": "Connection reset produced 200 OK with size=0",
+                "workaround": "Manual read-back size check and DELETE retry loop"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let item = body_json(created).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    assert_eq!(item["status"], "open");
+    assert_eq!(item["agent"], "personal-lm-sync");
+
+    // 4. List open feedback.
+    let list_j = body_json(f.app.clone().oneshot(req("GET", "/api/feedback?status=open")).await.unwrap()).await;
+    assert_eq!(list_j["total"], 1);
+    assert_eq!(list_j["open"], 1);
+    assert_eq!(list_j["items"][0]["id"], id);
+
+    // 5. Resolve feedback via PATCH.
+    let resolved = f
+        .app
+        .clone()
+        .oneshot(req_json(
+            "PATCH",
+            &format!("/api/feedback/{id}"),
+            json!({ "status": "resolved", "resolution": "Fixed in 71621fe: enforce Content-Length before commit" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let res_j = body_json(resolved).await;
+    assert_eq!(res_j["status"], "resolved");
+    assert!(res_j["resolution"].as_str().unwrap().contains("71621fe"));
+
+    // 6. Filter open now returns 0 items; persisted file exists under .ostore/feedback.json.
+    let open_after = body_json(f.app.clone().oneshot(req("GET", "/api/feedback?status=open")).await.unwrap()).await;
+    assert_eq!(open_after["open"], 0);
+    assert!(open_after["items"].as_array().unwrap().is_empty());
+    assert!(f._root.path().join(".ostore/feedback.json").is_file());
+
+    // 7. Delete feedback.
+    let del = f.app.clone().oneshot(req("DELETE", &format!("/api/feedback/{id}"))).await.unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    let list_end = body_json(f.app.clone().oneshot(req("GET", "/api/feedback")).await.unwrap()).await;
+    assert_eq!(list_end["total"], 0);
+}

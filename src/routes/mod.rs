@@ -6,6 +6,7 @@ pub mod batch;
 pub mod cluster;
 pub mod dedup;
 pub mod events;
+pub mod feedback;
 pub mod files;
 pub mod help;
 pub mod list;
@@ -16,7 +17,7 @@ pub mod webhooks;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{Response as HttpResponse, StatusCode, header};
 use axum::middleware;
-use axum::routing::{any, delete, get, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::compression::predicate::DefaultPredicate;
@@ -74,6 +75,8 @@ pub fn build_router(state: AppState) -> Router {
     let protected_api = Router::new()
         .route("/help", get(help::help))
         .route("/tools/xfer.py", get(help::xfer_script))
+        .route("/feedback", post(feedback::create).get(feedback::list))
+        .route("/feedback/{id}", patch(feedback::update).delete(feedback::delete))
         .route("/list", get(list::list))
         .route("/stat", get(list::stat))
         .route(

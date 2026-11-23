@@ -46,6 +46,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
             self.status,
+            [("X-Ostore-Help", "/api/help")],
             Json(json!({ "error": self.message, "code": self.code })),
         )
             .into_response()
