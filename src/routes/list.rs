@@ -114,41 +114,57 @@ pub async fn list(
     let recursive = truthy(&q.recursive);
     let checksums = truthy(&q.checksums);
 
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(abs, rel.clone())];
-    while let Some((dir_abs, dir_rel)) = stack.pop() {
-        let mut rd = tokio::fs::read_dir(&dir_abs).await.map_err(ApiError::internal)?;
-        let mut dirs: Vec<(String, std::path::PathBuf, String, std::fs::Metadata)> = Vec::new();
-        let mut files: Vec<(String, std::path::PathBuf, String, std::fs::Metadata)> = Vec::new();
-        while let Some(de) = rd.next_entry().await.map_err(ApiError::internal)? {
-            let name = de.file_name().to_string_lossy().into_owned();
-            if hidden(&name) {
-                continue;
+    // Run directory traversal + stat inside a single blocking task instead of
+    // two `tokio::fs` spawn_blocking hops per entry (huge speedup for 10k+ dirs).
+    let walk_abs = abs.clone();
+    let walk_rel = rel.clone();
+    let raw_items = tokio::task::spawn_blocking(move || -> Result<Vec<(bool, String, std::path::PathBuf, String, std::fs::Metadata)>, std::io::Error> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(std::path::PathBuf, String)> = vec![(walk_abs, walk_rel)];
+        while let Some((dir_abs, dir_rel)) = stack.pop() {
+            let rd = std::fs::read_dir(&dir_abs)?;
+            let mut dirs: Vec<(String, std::path::PathBuf, String, std::fs::Metadata)> = Vec::new();
+            let mut files: Vec<(String, std::path::PathBuf, String, std::fs::Metadata)> = Vec::new();
+            for de in rd {
+                let de = de?;
+                let name = de.file_name().to_string_lossy().into_owned();
+                if hidden(&name) {
+                    continue;
+                }
+                let child_abs = de.path();
+                let child_rel = if dir_rel.is_empty() { name.clone() } else { format!("{dir_rel}/{name}") };
+                let m = de.metadata()?;
+                if m.is_dir() {
+                    dirs.push((name, child_abs, child_rel, m));
+                } else {
+                    files.push((name, child_abs, child_rel, m));
+                }
             }
-            let child_abs = de.path();
-            let child_rel = if dir_rel.is_empty() { name.clone() } else { format!("{dir_rel}/{name}") };
-            let m = de.metadata().await.map_err(ApiError::internal)?;
-            if m.is_dir() {
-                dirs.push((name, child_abs, child_rel, m));
+            // Directories first, then files, each sorted by name.
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let next_dirs: Vec<(std::path::PathBuf, String)> = if recursive {
+                dirs.iter().rev().map(|(_, p, r, _)| (p.clone(), r.clone())).collect()
             } else {
-                files.push((name, child_abs, child_rel, m));
+                Vec::new()
+            };
+            for (name, child_abs, child_rel, m) in dirs {
+                out.push((true, name, child_abs, child_rel, m));
             }
-        }
-        // Directories first, then files, each sorted by name.
-        dirs.sort_by(|a, b| a.0.cmp(&b.0));
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, child_abs, child_rel, m) in &dirs {
-            entries.push(entry(&st, child_rel.clone(), name.clone(), child_abs, m, checksums, !recursive).await?);
-        }
-        for (name, child_abs, child_rel, m) in &files {
-            entries.push(entry(&st, child_rel.clone(), name.clone(), child_abs, m, checksums, false).await?);
-        }
-        if recursive {
-            // Push reversed so subdirectories are visited in name order.
-            for (_, sub_abs, sub_rel, _) in dirs.into_iter().rev() {
-                stack.push((sub_abs, sub_rel));
+            for (name, child_abs, child_rel, m) in files {
+                out.push((false, name, child_abs, child_rel, m));
             }
+            stack.extend(next_dirs);
         }
+        Ok(out)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+
+    let mut entries: Vec<Entry> = Vec::with_capacity(raw_items.len());
+    for (is_dir, name, child_abs, child_rel, m) in raw_items {
+        entries.push(entry(&st, child_rel, name, &child_abs, &m, checksums, is_dir && !recursive).await?);
     }
 
     // For recursive listings, aggregate directory sizes & item counts in a single
