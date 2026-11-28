@@ -51,6 +51,11 @@ pub struct ClusterConfig {
     pub nodes: Vec<NodeConfig>,
     #[serde(default)]
     pub replicate_prefixes: Vec<String>,
+    /// Prefixes whose local L2 file should be deleted immediately after
+    /// confirmed upload to Google Drive L3 (reads transparently fall back to L3).
+    /// Empty means never offload local files.
+    #[serde(default)]
+    pub l3_offload_prefixes: Vec<String>,
 }
 
 impl ClusterConfig {
@@ -846,6 +851,38 @@ impl ClusterManager {
         false
     }
 
+    /// Return true if `rel_path` should have its local L2 copy removed after
+    /// confirmed upload to Google Drive L3. Empty `l3_offload_prefixes` never offloads.
+    pub fn should_l3_offload(&self, rel_path: &str) -> bool {
+        let prefixes = self.config.read().unwrap().l3_offload_prefixes.clone();
+        if prefixes.is_empty() {
+            return false;
+        }
+        Self::matches_prefixes(&prefixes, rel_path)
+    }
+
+    /// Delete the local L2 copy of an object that is confirmed present in Google Drive L3.
+    async fn offload_local_file(&self, rel_path: &str, abs_path: &Path) {
+        let size = tokio::fs::metadata(abs_path).await.map(|m| m.len()).unwrap_or(0);
+        match tokio::fs::remove_file(abs_path).await {
+            Ok(()) => {
+                tracing::info!(
+                    path = %rel_path,
+                    bytes_freed = size,
+                    "offloaded L2 local copy after confirmed GDrive L3 upload"
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    path = %rel_path,
+                    error = %e,
+                    "failed to offload L2 local copy after GDrive L3 upload"
+                );
+            }
+        }
+    }
+
     /// Replicate an uploaded file to remote nodes asynchronously in background.
     pub fn replicate_put_bg(self: Arc<Self>, rel_path: String, abs_path: PathBuf) {
         if !self.should_replicate(&rel_path) {
@@ -861,6 +898,7 @@ impl ClusterManager {
         let nodes = self.config.read().unwrap().nodes.clone();
         let file_size = tokio::fs::metadata(abs_path).await.map(|m| m.len()).unwrap_or(0);
         let metrics = self.get_metrics().await;
+        let mut gdrive_uploaded = false;
 
         for node in nodes {
             if node.is_local || !self.should_replicate_to_node(&node, rel_path) {
@@ -875,6 +913,7 @@ impl ClusterManager {
                     };
                     match gdrive.upload_file(rel_path, abs_path, &md5).await {
                         Ok(_) => {
+                            gdrive_uploaded = true;
                             let lat = node_start.elapsed().as_millis() as u64;
                             if let Some(m) = &metrics {
                                 m.record_replication(&node.id, true, file_size, lat);
@@ -933,6 +972,9 @@ impl ClusterManager {
                     tracing::warn!(node = %node.id, path = %rel_path, error = %e, "replication request error");
                 }
             }
+        }
+        if gdrive_uploaded && self.should_l3_offload(rel_path) {
+            self.offload_local_file(rel_path, abs_path).await;
         }
         self.invalidate_topology_cache().await;
     }
@@ -1582,6 +1624,7 @@ impl ClusterManager {
         let mut total_remote_probe_ms = 0u64;
         let mut total_data_transfer_ms = 0u64;
         let mut total_bytes_transferred = 0u64;
+        let mut l3_offload_candidates: Vec<(String, PathBuf)> = Vec::new();
 
         for node in &nodes_to_sync {
             if cancel.is_cancelled() {
@@ -1648,6 +1691,9 @@ impl ClusterManager {
 
                         if let Some(r_md5) = remote_map.get(rel_path) {
                             if r_md5 == md5 {
+                                if self.should_l3_offload(rel_path) {
+                                    l3_offload_candidates.push((rel_path.clone(), self.root.join(rel_path)));
+                                }
                                 res.skipped += 1;
                                 let mut p = self.live_progress.write().await;
                                 p.skipped_count += 1;
@@ -1669,6 +1715,9 @@ impl ClusterManager {
 
                         match gdrive.upload_file(rel_path, &abs_path, md5).await {
                             Ok(_) => {
+                                if self.should_l3_offload(rel_path) {
+                                    l3_offload_candidates.push((rel_path.clone(), abs_path.clone()));
+                                }
                                 res.synced += 1;
                                 res.bytes_transferred += file_size;
                                 total_bytes_transferred += file_size;
@@ -1915,6 +1964,10 @@ impl ClusterManager {
             }
 
             node_results.push(res);
+        }
+
+        for (rel_path, abs_path) in l3_offload_candidates {
+            self.offload_local_file(&rel_path, &abs_path).await;
         }
 
         let total_checked = node_results.iter().map(|n| n.total_checked).max().unwrap_or(0);
@@ -2275,5 +2328,43 @@ impl ClusterManager {
         *self.cached_topology.write().await = None;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ChecksumCache;
+
+    #[test]
+    fn l3_offload_prefixes_empty_never_offloads() {
+        let cfg = ClusterConfig {
+            nodes: vec![],
+            replicate_prefixes: vec!["xstream/media".to_string()],
+            l3_offload_prefixes: vec![],
+        };
+        let cm = ClusterManager::new(
+            cfg,
+            PathBuf::from("/tmp"),
+            Arc::new(ChecksumCache::new()),
+        );
+        assert!(!cm.should_l3_offload("xstream/media/abc.mp4"));
+    }
+
+    #[test]
+    fn l3_offload_prefixes_matches_only_configured_prefixes() {
+        let cfg = ClusterConfig {
+            nodes: vec![],
+            replicate_prefixes: vec![],
+            l3_offload_prefixes: vec!["xstream/media".to_string()],
+        };
+        let cm = ClusterManager::new(
+            cfg,
+            PathBuf::from("/tmp"),
+            Arc::new(ChecksumCache::new()),
+        );
+        assert!(cm.should_l3_offload("xstream/media/deadbeef.mp4"));
+        assert!(!cm.should_l3_offload("meta/x-pornographic-creators.txt"));
+        assert!(!cm.should_l3_offload("xstream/other/abc.mp4"));
     }
 }
