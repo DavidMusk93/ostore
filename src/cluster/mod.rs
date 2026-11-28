@@ -40,6 +40,9 @@ pub struct NodeConfig {
     pub gdrive_refresh_token: Option<String>,
     #[serde(default)]
     pub gdrive_root_folder_id: Option<String>,
+    /// Optional per-node replication prefix override. When `None`, inherits global `ClusterConfig.replicate_prefixes`.
+    #[serde(default)]
+    pub replicate_prefixes: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -800,16 +803,45 @@ impl ClusterManager {
         (count, total_bytes)
     }
 
-    pub fn should_replicate(&self, rel_path: &str) -> bool {
-        let prefixes = self.config.read().unwrap().replicate_prefixes.clone();
+    /// Return the active Google Drive L3 client, if configured.
+    pub async fn gdrive_client(&self) -> Option<Arc<GDriveClient>> {
+        self.gdrive.read().await.clone()
+    }
+
+    fn matches_prefixes(prefixes: &[String], rel_path: &str) -> bool {
         if prefixes.is_empty() {
             return true;
         }
-        for prefix in &prefixes {
+        for prefix in prefixes {
             let p = prefix.trim_matches('/');
             if p == "*" || rel_path == p || rel_path.starts_with(&format!("{p}/")) {
                 return true;
             }
+        }
+        false
+    }
+
+    /// Return true if `rel_path` should be replicated to `node`.
+    pub fn should_replicate_to_node(&self, node: &NodeConfig, rel_path: &str) -> bool {
+        if let Some(node_prefixes) = &node.replicate_prefixes {
+            return Self::matches_prefixes(node_prefixes, rel_path);
+        }
+        let global = self.config.read().unwrap().replicate_prefixes.clone();
+        Self::matches_prefixes(&global, rel_path)
+    }
+
+    pub fn should_replicate(&self, rel_path: &str) -> bool {
+        let cfg = self.config.read().unwrap().clone();
+        if cfg
+            .nodes
+            .iter()
+            .filter(|n| !n.is_local)
+            .any(|n| match &n.replicate_prefixes {
+                Some(p) => Self::matches_prefixes(p, rel_path),
+                None => Self::matches_prefixes(&cfg.replicate_prefixes, rel_path),
+            })
+        {
+            return true;
         }
         false
     }
@@ -831,7 +863,7 @@ impl ClusterManager {
         let metrics = self.get_metrics().await;
 
         for node in nodes {
-            if node.is_local {
+            if node.is_local || !self.should_replicate_to_node(&node, rel_path) {
                 continue;
             }
             let node_start = Instant::now();
@@ -913,7 +945,7 @@ impl ClusterManager {
         let nodes = self.config.read().unwrap().nodes.clone();
         tokio::spawn(async move {
             for node in nodes {
-                if node.is_local {
+                if node.is_local || !self.should_replicate_to_node(&node, &rel_path) {
                     continue;
                 }
                 if node.node_type.as_deref() == Some("gdrive") || node.id == "gdrive" {
@@ -2167,6 +2199,11 @@ impl ClusterManager {
             ClusterConfig::default()
         };
 
+        let existing_prefixes = cluster_cfg
+            .nodes
+            .iter()
+            .find(|n| n.id == "gdrive")
+            .and_then(|n| n.replicate_prefixes.clone());
         let gdrive_node = NodeConfig {
             id: "gdrive".to_string(),
             name: "Google Drive Cloud".to_string(),
@@ -2178,6 +2215,7 @@ impl ClusterManager {
             gdrive_client_secret: Some(cfg.client_secret.clone()),
             gdrive_refresh_token: Some(cfg.refresh_token.clone()),
             gdrive_root_folder_id: Some(cfg.root_folder_id.clone()),
+            replicate_prefixes: existing_prefixes,
         };
 
         if let Some(pos) = cluster_cfg.nodes.iter().position(|n| n.id == "gdrive") {

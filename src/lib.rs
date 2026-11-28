@@ -13,7 +13,9 @@ pub mod content_type;
 pub mod dedup;
 pub mod error;
 pub mod events;
+pub mod l3_cache;
 pub mod metrics;
+pub mod pack;
 pub mod paths;
 pub mod range;
 pub mod routes;
@@ -239,6 +241,8 @@ pub struct AppState {
     pub dedup: Arc<dedup::DedupStore>,
     /// Persistent agent feedback store (`.ostore/feedback.json`).
     pub feedback: Arc<routes::feedback::FeedbackStore>,
+    /// S2 `cachey`-inspired 4 MiB paged read-through cache for L3 (Google Drive) objects.
+    pub l3_cache: Arc<l3_cache::L3PageCache>,
 }
 
 impl AppState {
@@ -268,6 +272,7 @@ impl AppState {
         let sessions = Arc::new(auth_otp::SessionStore::load_or_create(&root));
         let dedup = Arc::new(dedup::DedupStore::new(root.clone()));
         let feedback = Arc::new(routes::feedback::FeedbackStore::load(&root));
+        let l3_cache = Arc::new(l3_cache::L3PageCache::new(&root));
         Ok(Self {
             webhooks: Arc::new(WebhookStore::load(&root, metrics.clone())),
             root,
@@ -286,6 +291,7 @@ impl AppState {
             sessions,
             dedup,
             feedback,
+            l3_cache,
         })
     }
 

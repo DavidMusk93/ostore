@@ -316,7 +316,13 @@ pub async fn get_file(
     let start_instant = std::time::Instant::now();
     let head_only = method == Method::HEAD;
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
-    let meta = tokio::fs::metadata(&abs).await.map_err(|e| io_err(e, &rel))?;
+    let meta = match tokio::fs::metadata(&abs).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return serve_from_l3_gdrive(&st, &abs, &rel, &q, head_only, &headers, start_instant).await;
+        }
+        Err(e) => return Err(io_err(e, &rel)),
+    };
     if meta.is_dir() {
         return Err(ApiError::bad_request("IS_A_DIR", format!("{rel} is a directory")));
     }
@@ -462,6 +468,172 @@ pub async fn get_file(
     }
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(header::CONTENT_RANGE, hv(format!("bytes {}-{}/{}", start, start + len - 1, size)));
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .map_err(ApiError::internal)
+}
+
+/// Transparent L3 (Google Drive) HTTP Range read-through backed by the 4 MiB paged `L3PageCache`.
+async fn serve_from_l3_gdrive(
+    st: &AppState,
+    abs: &std::path::Path,
+    rel: &str,
+    q: &FileGetQuery,
+    head_only: bool,
+    headers: &HeaderMap,
+    start_instant: std::time::Instant,
+) -> Result<Response, ApiError> {
+    let Some(cluster) = &st.cluster else {
+        return Err(ApiError::not_found(rel));
+    };
+    let Some(gdrive) = cluster.gdrive_client().await else {
+        return Err(ApiError::not_found(rel));
+    };
+    let gmeta = gdrive
+        .get_file_metadata(rel)
+        .await
+        .map_err(|e| ApiError::internal(format!("l3 gdrive stat error: {e}")))?
+        .filter(|m| !m.is_dir)
+        .ok_or_else(|| ApiError::not_found(rel))?;
+
+    let size = gmeta.size;
+    let etag = match &gmeta.md5 {
+        Some(md5) => format!("\"{md5}\""),
+        None => format!("\"{}-{}\"", gmeta.id, size),
+    };
+    let content_type = if gmeta.mime_type.is_empty() || gmeta.mime_type == "application/octet-stream" {
+        crate::content_type::detect_content_type_from_path(abs)
+    } else {
+        gmeta.mime_type.clone()
+    };
+
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let parsed = match range_hdr {
+        None => None,
+        Some(h) => match range::parse_range(h, size) {
+            Ok(r) => r,
+            Err(()) => {
+                return Ok((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, hv(format!("bytes */{size}")))],
+                    Json(json!({
+                        "error": format!("range not satisfiable for object of {size} bytes"),
+                        "code": "RANGE_NOT_SATISFIABLE",
+                    })),
+                )
+                    .into_response());
+            }
+        },
+    };
+
+    let (status, start, len) = match parsed {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
+        None => (StatusCode::OK, 0, size),
+    };
+
+    let filename = abs.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let disp_type = if truthy(&q.download) || truthy(&q.attachment) {
+        "attachment"
+    } else {
+        "inline"
+    };
+    let encoded_fn = urlencoding::encode(filename);
+    let ascii_fallback = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>();
+    let disposition = format!(
+        "{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_fn}"
+    );
+
+    if head_only {
+        let server_time_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, hv(content_type))
+            .header(header::CONTENT_DISPOSITION, hv(disposition))
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, hv(etag))
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .header("X-Ostore-Tier", "l3-gdrive")
+            .header("Server-Timing", format!("total;dur={server_time_ms:.2}"));
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(
+                header::CONTENT_RANGE,
+                hv(format!("bytes {}-{}/{}", start, start + len - 1, size)),
+            );
+        }
+        return builder.body(Body::empty()).map_err(ApiError::internal);
+    }
+
+    // For bounded Range reads (<= 16 MiB, covering all video player chunks), serve via the
+    // 4 MiB aligned L3PageCache with +1 page background prefetch.
+    if size > 0 && len <= crate::l3_cache::L3_CACHE_MAX_RANGE_BYTES {
+        let end = start + len - 1;
+        let (bytes, cache_hit) = st
+            .l3_cache
+            .read_range(&gdrive, &gmeta.id, size, start, end)
+            .await
+            .map_err(|e| ApiError::internal(format!("l3 gdrive read error: {e}")))?;
+        st.metrics
+            .download_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let tier = if cache_hit {
+            "l3-gdrive-cache"
+        } else {
+            "l3-gdrive"
+        };
+        let server_time_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, hv(content_type))
+            .header(header::CONTENT_DISPOSITION, hv(disposition))
+            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, hv(etag))
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .header("X-Ostore-Tier", tier)
+            .header("Server-Timing", format!("total;dur={server_time_ms:.2}"));
+        if status == StatusCode::PARTIAL_CONTENT {
+            builder = builder.header(
+                header::CONTENT_RANGE,
+                hv(format!("bytes {start}-{end}/{size}")),
+            );
+        }
+        return builder.body(Body::from(bytes)).map_err(ApiError::internal);
+    }
+
+    // Large streaming download (> 16 MiB): stream straight from Google Drive without polluting L3 cache.
+    let fwd_range = (status == StatusCode::PARTIAL_CONTENT)
+        .then(|| format!("bytes={}-{}", start, start + len - 1));
+    let upstream = gdrive
+        .stream_range(&gmeta.id, fwd_range.as_deref())
+        .await
+        .map_err(|e| ApiError::internal(format!("l3 gdrive stream error: {e}")))?;
+    let metrics = st.metrics.clone();
+    let stream = upstream.bytes_stream().inspect(move |r| {
+        if let Ok(b) = r {
+            metrics.download_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        }
+    });
+    let server_time_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, hv(content_type))
+        .header(header::CONTENT_DISPOSITION, hv(disposition))
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, hv(etag))
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header("X-Ostore-Tier", "l3-gdrive-stream")
+        .header("Server-Timing", format!("total;dur={server_time_ms:.2}"));
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            hv(format!("bytes {}-{}/{}", start, start + len - 1, size)),
+        );
     }
     builder
         .body(Body::from_stream(stream))

@@ -661,92 +661,112 @@ impl GDriveClient {
         // Cooperative delay to keep overall request throughput strictly under Google Drive's 10 req/s threshold
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        let file_bytes = tokio::fs::read(abs_path)
+        let actual_size = tokio::fs::metadata(abs_path)
             .await
-            .map_err(|e| format!("read file for gdrive upload error: {e}"))?;
+            .map_err(|e| format!("stat file for gdrive upload error: {e}"))?
+            .len();
 
         let mime = mime_guess::from_path(abs_path)
             .first_or_octet_stream()
             .to_string();
 
-        let actual_size = file_bytes.len() as u64;
-        let meta = if let Some(exist) = existing {
-            // Update file content via PATCH
-            let url = format!("{GDRIVE_UPLOAD_BASE}/files/{}?uploadType=media&fields=id,name,mimeType,size,md5Checksum,modifiedTime", exist.id);
-            let resp = self
-                .execute_with_retry("patch gdrive file", |token| {
-                    self.client
-                        .patch(&url)
-                        .header("Authorization", format!("Bearer {token}"))
-                        .header("Content-Type", &mime)
-                        .body(file_bytes.clone())
-                })
-                .await?;
-
-            if !resp.status().is_success() {
-                return Err(format!("patch gdrive file HTTP {}", resp.status()));
-            }
-
-            let item: DriveFileItem = resp.json().await.map_err(|e| e.to_string())?;
-            GDriveFileMeta {
-                id: item.id,
-                name: item.name,
-                mime_type: item.mime_type.unwrap_or(mime),
-                size: item.size.and_then(|s| s.parse().ok()).unwrap_or(actual_size),
-                md5: item.md5_checksum.or_else(|| Some(expected_md5.to_string())),
-                modified_time: item.modified_time.and_then(|t| t.parse().ok()),
-                is_dir: false,
-            }
+        // Stream large files (>= 8 MiB) via Google Drive resumable upload in 16 MiB chunks
+        // so multi-GB videos never load into RAM or OOM the host.
+        const RESUMABLE_THRESHOLD: u64 = 8 * 1024 * 1024;
+        let meta = if actual_size >= RESUMABLE_THRESHOLD {
+            self.upload_file_resumable(
+                abs_path,
+                &file_name,
+                &parent_id,
+                existing.as_ref().map(|e| e.id.as_str()),
+                &mime,
+                actual_size,
+                expected_md5,
+            )
+            .await?
         } else {
-            // Multipart upload: metadata + data
-            let boundary = "-------314159265358979323846";
-            let delimiter = format!("\r\n--{boundary}\r\n");
-            let close_delim = format!("\r\n--{boundary}--\r\n");
+            let file_bytes = tokio::fs::read(abs_path)
+                .await
+                .map_err(|e| format!("read file for gdrive upload error: {e}"))?;
 
-            let metadata_json = serde_json::json!({
-                "name": file_name,
-                "parents": [parent_id]
-            })
-            .to_string();
+            if let Some(exist) = existing {
+                // Update file content via PATCH
+                let url = format!("{GDRIVE_UPLOAD_BASE}/files/{}?uploadType=media&fields=id,name,mimeType,size,md5Checksum,modifiedTime", exist.id);
+                let resp = self
+                    .execute_with_retry("patch gdrive file", |token| {
+                        self.client
+                            .patch(&url)
+                            .header("Authorization", format!("Bearer {token}"))
+                            .header("Content-Type", &mime)
+                            .body(file_bytes.clone())
+                    })
+                    .await?;
 
-            let mut body = Vec::new();
-            body.extend_from_slice(delimiter.as_bytes());
-            body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
-            body.extend_from_slice(metadata_json.as_bytes());
+                if !resp.status().is_success() {
+                    return Err(format!("patch gdrive file HTTP {}", resp.status()));
+                }
 
-            body.extend_from_slice(delimiter.as_bytes());
-            body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
-            body.extend_from_slice(&file_bytes);
+                let item: DriveFileItem = resp.json().await.map_err(|e| e.to_string())?;
+                GDriveFileMeta {
+                    id: item.id,
+                    name: item.name,
+                    mime_type: item.mime_type.unwrap_or(mime),
+                    size: item.size.and_then(|s| s.parse().ok()).unwrap_or(actual_size),
+                    md5: item.md5_checksum.or_else(|| Some(expected_md5.to_string())),
+                    modified_time: item.modified_time.and_then(|t| t.parse().ok()),
+                    is_dir: false,
+                }
+            } else {
+                // Multipart upload: metadata + data
+                let boundary = "-------314159265358979323846";
+                let delimiter = format!("\r\n--{boundary}\r\n");
+                let close_delim = format!("\r\n--{boundary}--\r\n");
 
-            body.extend_from_slice(close_delim.as_bytes());
-
-            let url = format!("{GDRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,mimeType,size,md5Checksum,modifiedTime");
-            let resp = self
-                .execute_with_retry("multipart gdrive upload", |token| {
-                    self.client
-                        .post(&url)
-                        .header("Authorization", format!("Bearer {token}"))
-                        .header(
-                            "Content-Type",
-                            format!("multipart/related; boundary={boundary}"),
-                        )
-                        .body(body.clone())
+                let metadata_json = serde_json::json!({
+                    "name": file_name,
+                    "parents": [parent_id]
                 })
-                .await?;
+                .to_string();
 
-            if !resp.status().is_success() {
-                return Err(format!("multipart gdrive upload HTTP {}", resp.status()));
-            }
+                let mut body = Vec::new();
+                body.extend_from_slice(delimiter.as_bytes());
+                body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
+                body.extend_from_slice(metadata_json.as_bytes());
 
-            let item: DriveFileItem = resp.json().await.map_err(|e| e.to_string())?;
-            GDriveFileMeta {
-                id: item.id,
-                name: item.name,
-                mime_type: item.mime_type.unwrap_or(mime),
-                size: item.size.and_then(|s| s.parse().ok()).unwrap_or(actual_size),
-                md5: item.md5_checksum.or_else(|| Some(expected_md5.to_string())),
-                modified_time: item.modified_time.and_then(|t| t.parse().ok()),
-                is_dir: false,
+                body.extend_from_slice(delimiter.as_bytes());
+                body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+                body.extend_from_slice(&file_bytes);
+
+                body.extend_from_slice(close_delim.as_bytes());
+
+                let url = format!("{GDRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,mimeType,size,md5Checksum,modifiedTime");
+                let resp = self
+                    .execute_with_retry("multipart gdrive upload", |token| {
+                        self.client
+                            .post(&url)
+                            .header("Authorization", format!("Bearer {token}"))
+                            .header(
+                                "Content-Type",
+                                format!("multipart/related; boundary={boundary}"),
+                            )
+                            .body(body.clone())
+                    })
+                    .await?;
+
+                if !resp.status().is_success() {
+                    return Err(format!("multipart gdrive upload HTTP {}", resp.status()));
+                }
+
+                let item: DriveFileItem = resp.json().await.map_err(|e| e.to_string())?;
+                GDriveFileMeta {
+                    id: item.id,
+                    name: item.name,
+                    mime_type: item.mime_type.unwrap_or(mime),
+                    size: item.size.and_then(|s| s.parse().ok()).unwrap_or(actual_size),
+                    md5: item.md5_checksum.or_else(|| Some(expected_md5.to_string())),
+                    modified_time: item.modified_time.and_then(|t| t.parse().ok()),
+                    is_dir: false,
+                }
             }
         };
 
@@ -797,5 +817,169 @@ impl GDriveClient {
             }
         }
         Ok(())
+    }
+
+    /// Upload a large file (>= 8 MiB) in 16 MiB chunks via Google Drive resumable upload protocol.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_file_resumable(
+        &self,
+        abs_path: &Path,
+        file_name: &str,
+        parent_id: &str,
+        existing_id: Option<&str>,
+        mime: &str,
+        total_size: u64,
+        expected_md5: &str,
+    ) -> Result<GDriveFileMeta, String> {
+        use tokio::io::AsyncReadExt;
+
+        let init_url = if let Some(eid) = existing_id {
+            format!("{GDRIVE_UPLOAD_BASE}/files/{eid}?uploadType=resumable&fields=id,name,mimeType,size,md5Checksum,modifiedTime")
+        } else {
+            format!("{GDRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,mimeType,size,md5Checksum,modifiedTime")
+        };
+        let meta_body = if existing_id.is_some() {
+            serde_json::json!({ "name": file_name }).to_string()
+        } else {
+            serde_json::json!({ "name": file_name, "parents": [parent_id] }).to_string()
+        };
+
+        let init_resp = self
+            .execute_with_retry("init gdrive resumable upload", |token| {
+                let req = if existing_id.is_some() {
+                    self.client.patch(&init_url)
+                } else {
+                    self.client.post(&init_url)
+                };
+                req.header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json; charset=UTF-8")
+                    .header("X-Upload-Content-Type", mime)
+                    .header("X-Upload-Content-Length", total_size.to_string())
+                    .body(meta_body.clone())
+            })
+            .await?;
+
+        if !init_resp.status().is_success() {
+            return Err(format!("init gdrive resumable upload HTTP {}", init_resp.status()));
+        }
+        let session_uri = init_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "gdrive resumable upload missing Location header".to_string())?
+            .to_string();
+
+        // 16 MiB chunk size (must be a multiple of 256 KiB per Google Drive API spec).
+        const CHUNK_SIZE: usize = 16 * 1024 * 1024;
+        let mut file = tokio::fs::File::open(abs_path)
+            .await
+            .map_err(|e| format!("open file for resumable upload: {e}"))?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut offset: u64 = 0;
+
+        while offset < total_size {
+            let mut filled = 0usize;
+            while filled < CHUNK_SIZE && offset + (filled as u64) < total_size {
+                let n = file
+                    .read(&mut buf[filled..])
+                    .await
+                    .map_err(|e| format!("read chunk for resumable upload: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let end = offset + (filled as u64) - 1;
+            let content_range = format!("bytes {offset}-{end}/{total_size}");
+            let chunk_bytes = axum::body::Bytes::copy_from_slice(&buf[..filled]);
+
+            let resp = self
+                .client
+                .put(&session_uri)
+                .header("Content-Type", mime)
+                .header("Content-Range", &content_range)
+                .timeout(Duration::from_secs(180))
+                .body(chunk_bytes)
+                .send()
+                .await
+                .map_err(|e| format!("resumable chunk upload error at {offset}: {e}"))?;
+
+            let status = resp.status();
+            offset = end + 1;
+            if status.as_u16() == 308 {
+                continue;
+            }
+            if status.is_success() {
+                let item: DriveFileItem = resp.json().await.map_err(|e| e.to_string())?;
+                return Ok(GDriveFileMeta {
+                    id: item.id,
+                    name: item.name,
+                    mime_type: item.mime_type.unwrap_or_else(|| mime.to_string()),
+                    size: item.size.and_then(|s| s.parse().ok()).unwrap_or(total_size),
+                    md5: item.md5_checksum.or_else(|| Some(expected_md5.to_string())),
+                    modified_time: item.modified_time.and_then(|t| t.parse().ok()),
+                    is_dir: false,
+                });
+            }
+            let body_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("resumable chunk upload HTTP {status}: {body_txt}"));
+        }
+
+        Err("resumable upload ended without completion response".to_string())
+    }
+
+    /// Download an exact inclusive byte range `[start, end_inclusive]` from a Google Drive file.
+    pub async fn download_range(
+        &self,
+        file_id: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<axum::body::Bytes, String> {
+        let url = format!("{GDRIVE_API_BASE}/files/{file_id}?alt=media");
+        let range_val = format!("bytes={start}-{end_inclusive}");
+        let resp = self
+            .execute_with_retry("download gdrive range", |token| {
+                self.client
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Range", &range_val)
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("gdrive range download HTTP {status}"));
+        }
+        resp.bytes()
+            .await
+            .map_err(|e| format!("gdrive range body error: {e}"))
+    }
+
+    /// Open a streaming HTTP response for a Google Drive file (with optional `Range` header).
+    pub async fn stream_range(
+        &self,
+        file_id: &str,
+        range_hdr: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        let url = format!("{GDRIVE_API_BASE}/files/{file_id}?alt=media");
+        let resp = self
+            .execute_with_retry("stream gdrive range", |token| {
+                let mut req = self
+                    .client
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"));
+                if let Some(r) = range_hdr {
+                    req = req.header("Range", r);
+                }
+                req
+            })
+            .await?;
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("gdrive stream HTTP {status}"));
+        }
+        Ok(resp)
     }
 }
