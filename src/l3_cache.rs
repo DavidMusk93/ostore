@@ -1,10 +1,13 @@
-//! S2 `cachey`-inspired 4 MiB aligned paged read-through cache for L3 (Google Drive) objects.
+//! S2 `cachey` + OpenDAL `ConcurrentReader`-inspired 4 MiB aligned paged read-through cache
+//! for L3 (Google Drive) objects.
 //!
-//! Instead of copying multi-gigabyte archived videos onto local disk before playback,
-//! `L3PageCache` fetches fixed 4 MiB aligned pages from Google Drive on demand, stores them
-//! under `<root>/.ostore/l3-cache/<file_id>/<page_idx>.page`, deduplicates concurrent fetches
-//! via per-page single-flight locks, prefetches the next sequential page (+1) in the background,
-//! and enforces a bounded LRU disk quota (default 10 GiB via `OSTORE_L3_CACHE_GB`).
+//! Features:
+//! - Fixed 4 MiB aligned pages under `<root>/.ostore/l3-cache/<file_id>/<page_idx>.page`
+//! - Per-page single-flight deduplication (concurrent readers never double-fetch a page)
+//! - Zero-copy `Bytes::slice` chunk list output (`Vec<Bytes>`) with concurrent multi-page fetch
+//! - Adaptive sequential prefetch: 1 page (4 MiB) on random seek, ramping up to 4 concurrent
+//!   pages (16 MiB) during sustained sequential playback or ML dataset scans
+//! - Bounded LRU disk quota (default 10 GiB via `OSTORE_L3_CACHE_GB`)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +15,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
+use futures::future::try_join_all;
 use tokio::sync::Mutex;
 
 use crate::cluster::gdrive::GDriveClient;
@@ -29,11 +33,21 @@ const DEFAULT_L3_CACHE_GB: u64 = 10;
 
 const L3_CACHE_DIR: &str = "l3-cache";
 
+/// Compute adaptive prefetch depth (in 4 MiB pages) from sequential streak length.
+pub fn prefetch_depth_for_streak(streak: u32) -> u64 {
+    match streak {
+        0 => 1,
+        1 => 2,
+        _ => 4,
+    }
+}
+
 /// Bounded LRU 4 MiB paged read-through cache for L3 remote objects.
 pub struct L3PageCache {
     cache_root: PathBuf,
     max_bytes: u64,
     inflight: Mutex<HashMap<(String, u64), Arc<Mutex<()>>>>,
+    seq_tracker: Mutex<HashMap<String, (u64, u32)>>,
     evict_lock: Mutex<()>,
 }
 
@@ -56,6 +70,7 @@ impl L3PageCache {
             cache_root,
             max_bytes,
             inflight: Mutex::new(HashMap::new()),
+            seq_tracker: Mutex::new(HashMap::new()),
             evict_lock: Mutex::new(()),
         }
     }
@@ -79,33 +94,55 @@ impl L3PageCache {
         )
     }
 
-    /// Read exact byte range `[start, end_inclusive]` from a Google Drive file via 4 MiB aligned pages.
+    async fn record_access_streak(&self, file_id: &str, first_page: u64, last_page: u64) -> u32 {
+        let mut map = self.seq_tracker.lock().await;
+        if map.len() > 1024 {
+            map.clear();
+        }
+        let streak = match map.get(file_id).copied() {
+            Some((prev_last, prev_streak))
+                if first_page == prev_last || first_page == prev_last.saturating_add(1) =>
+            {
+                prev_streak.saturating_add(1).min(4)
+            }
+            _ => 0,
+        };
+        map.insert(file_id.to_string(), (last_page, streak));
+        streak
+    }
+
+    /// Read exact byte range `[start, end_inclusive]` as a zero-copy list of `Bytes` chunks.
     ///
-    /// Returns `(bytes, all_pages_hit_local_cache)`. Also triggers a best-effort background
-    /// prefetch of the next sequential page (`last_page + 1`) for smooth video streaming.
-    pub async fn read_range(
+    /// Multi-page ranges are fetched concurrently, and adaptive sequential prefetch warms
+    /// 1..=4 pages ahead in the background. Returns `(chunks, total_bytes, all_pages_hit_cache)`.
+    pub async fn read_range_chunks(
         self: &Arc<Self>,
         gdrive: &Arc<GDriveClient>,
         file_id: &str,
         total_size: u64,
         start: u64,
         end_inclusive: u64,
-    ) -> Result<(Bytes, bool), String> {
+    ) -> Result<(Vec<Bytes>, u64, bool), String> {
         if total_size == 0 || start > end_inclusive || end_inclusive >= total_size {
             return Err(format!("invalid range {start}-{end_inclusive} for size {total_size}"));
         }
 
         let first_page = start / L3_PAGE_SIZE;
         let last_page = end_inclusive / L3_PAGE_SIZE;
-        let want_len = usize::try_from(end_inclusive - start + 1)
-            .map_err(|_| "range too large for buffer".to_string())?;
-        let mut out = Vec::with_capacity(want_len);
-        let mut all_hits = true;
 
-        for page_idx in first_page..=last_page {
+        // Fetch all spanning pages concurrently (OpenDAL ConcurrentReader style).
+        let page_futs = (first_page..=last_page).map(|page_idx| async move {
             let (page_bytes, hit) = self
                 .fetch_or_load_page(gdrive, file_id, total_size, page_idx)
                 .await?;
+            Ok::<(u64, Bytes, bool), String>((page_idx, page_bytes, hit))
+        });
+        let pages = try_join_all(page_futs).await?;
+
+        let mut chunks = Vec::with_capacity(pages.len());
+        let mut total_bytes = 0u64;
+        let mut all_hits = true;
+        for (page_idx, page_bytes, hit) in pages {
             if !hit {
                 all_hits = false;
             }
@@ -116,13 +153,20 @@ impl L3PageCache {
             )
             .unwrap_or(page_bytes.len());
             if slice_start < slice_end && slice_end <= page_bytes.len() {
-                out.extend_from_slice(&page_bytes[slice_start..slice_end]);
+                let slice = page_bytes.slice(slice_start..slice_end);
+                total_bytes = total_bytes.saturating_add(slice.len() as u64);
+                chunks.push(slice);
             }
         }
 
-        // Background +1 page prefetch for smooth sequential playback.
-        let next_page = last_page + 1;
-        if next_page * L3_PAGE_SIZE < total_size {
+        // Adaptive concurrent prefetch: 1 page on random seek, up to 4 pages on sequential scans.
+        let streak = self.record_access_streak(file_id, first_page, last_page).await;
+        let depth = prefetch_depth_for_streak(streak);
+        for offset in 1..=depth {
+            let next_page = last_page.saturating_add(offset);
+            if next_page.saturating_mul(L3_PAGE_SIZE) >= total_size {
+                break;
+            }
             let next_path = self.page_path(file_id, next_page);
             if !next_path.exists() {
                 let cache = Arc::clone(self);
@@ -134,7 +178,7 @@ impl L3PageCache {
             }
         }
 
-        Ok((Bytes::from(out), all_hits))
+        Ok((chunks, total_bytes, all_hits))
     }
 
     /// Fetch a single 4 MiB aligned page from disk cache or Google Drive (single-flight per page).
@@ -187,7 +231,6 @@ impl L3PageCache {
             let _ = tokio::fs::rename(&tmp, &path).await;
         }
 
-        // Enforce LRU quota asynchronously so the hot read path stays fast.
         if self.max_bytes > 0 {
             self.evict_if_needed().await;
         }
@@ -260,9 +303,6 @@ fn unix_nanos() -> u128 {
 }
 
 fn touch_mtime_best_effort(path: &Path) {
-    // Open for append/write metadata refresh is unnecessary; keep it zero-syscall-overhead
-    // unless we want exact LRU. A lightweight filetimes update via std::fs::File::set_modified
-    // is available since Rust 1.75.
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = f.set_modified(SystemTime::now());
     }
@@ -277,5 +317,15 @@ mod tests {
         let cache = L3PageCache::with_max_bytes(PathBuf::from("/tmp/l3test"), 1024);
         let p = cache.page_path("../evil/id:1", 3);
         assert_eq!(p, PathBuf::from("/tmp/l3test/___evil_id_1/3.page"));
+    }
+
+    #[tokio::test]
+    async fn sequential_reads_ramp_prefetch_depth_and_random_seek_resets() {
+        let cache = L3PageCache::with_max_bytes(PathBuf::from("/tmp/l3test-seq"), 1024);
+        assert_eq!(prefetch_depth_for_streak(cache.record_access_streak("f1", 0, 0).await), 1);
+        assert_eq!(prefetch_depth_for_streak(cache.record_access_streak("f1", 1, 1).await), 2);
+        assert_eq!(prefetch_depth_for_streak(cache.record_access_streak("f1", 2, 2).await), 4);
+        // Random seek far away resets streak back to 1 page (4 MiB) for low TTFB.
+        assert_eq!(prefetch_depth_for_streak(cache.record_access_streak("f1", 20, 20).await), 1);
     }
 }

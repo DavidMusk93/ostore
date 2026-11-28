@@ -568,18 +568,18 @@ async fn serve_from_l3_gdrive(
         return builder.body(Body::empty()).map_err(ApiError::internal);
     }
 
-    // For bounded Range reads (<= 16 MiB, covering all video player chunks), serve via the
-    // 4 MiB aligned L3PageCache with +1 page background prefetch.
+    // For bounded Range reads (<= 16 MiB, covering all video player & ML shard chunks),
+    // serve via the 4 MiB aligned L3PageCache with adaptive concurrent prefetch and zero-copy chunks.
     if size > 0 && len <= crate::l3_cache::L3_CACHE_MAX_RANGE_BYTES {
         let end = start + len - 1;
-        let (bytes, cache_hit) = st
+        let (chunks, total_len, cache_hit) = st
             .l3_cache
-            .read_range(&gdrive, &gmeta.id, size, start, end)
+            .read_range_chunks(&gdrive, &gmeta.id, size, start, end)
             .await
             .map_err(|e| ApiError::internal(format!("l3 gdrive read error: {e}")))?;
         st.metrics
             .download_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            .fetch_add(total_len, Ordering::Relaxed);
         let tier = if cache_hit {
             "l3-gdrive-cache"
         } else {
@@ -590,7 +590,7 @@ async fn serve_from_l3_gdrive(
             .status(status)
             .header(header::CONTENT_TYPE, hv(content_type))
             .header(header::CONTENT_DISPOSITION, hv(disposition))
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+            .header(header::CONTENT_LENGTH, total_len.to_string())
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::ETAG, hv(etag))
             .header(header::CACHE_CONTROL, "private, no-cache")
@@ -602,7 +602,10 @@ async fn serve_from_l3_gdrive(
                 hv(format!("bytes {start}-{end}/{size}")),
             );
         }
-        return builder.body(Body::from(bytes)).map_err(ApiError::internal);
+        let body_stream = futures::stream::iter(chunks.into_iter().map(Ok::<Bytes, std::io::Error>));
+        return builder
+            .body(Body::from_stream(body_stream))
+            .map_err(ApiError::internal);
     }
 
     // Large streaming download (> 16 MiB): stream straight from Google Drive without polluting L3 cache.
