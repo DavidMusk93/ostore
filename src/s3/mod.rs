@@ -5,6 +5,7 @@
 //! CopyObject, presigned URLs). Writes publish the same object events as `/api`.
 
 pub mod list;
+mod multipart;
 pub mod sigv4;
 mod xml;
 
@@ -71,6 +72,7 @@ pub fn router() -> Router<AppState> {
             get(object_get)
                 .head(object_get)
                 .put(put_object)
+                .post(post_object)
                 .delete(delete_object),
         )
         .fallback(not_found)
@@ -267,6 +269,17 @@ async fn put_object(
         Ok(v) => v,
         Err(e) => return xml_error(StatusCode::BAD_REQUEST, "InvalidRequest", &e.message, uri.path()),
     };
+    if let Some(q) = uri.query() {
+        if let (Some(uid), Some(pn_str)) = (
+            multipart::query_param(q, "uploadId"),
+            multipart::query_param(q, "partNumber"),
+        ) {
+            let Ok(pn) = pn_str.parse::<u32>() else {
+                return xml_error(StatusCode::BAD_REQUEST, "InvalidArgument", "invalid partNumber", uri.path());
+            };
+            return multipart::upload_part(&st, &uid, pn, body, &uri).await;
+        }
+    }
     if tokio::fs::metadata(&abs).await.map(|m| m.is_dir()).unwrap_or(false) {
         return xml_error(StatusCode::CONFLICT, "ObjectAlreadyExists", "object key names a directory", uri.path());
     }
@@ -323,6 +336,9 @@ async fn put_object(
     st.metrics.s3_puts.fetch_add(1, Ordering::Relaxed);
     let kind = if existed { events::UPDATED } else { events::CREATED };
     st.publish(kind, &rel, false, Some(size), None);
+    if let Some(cluster) = &st.cluster {
+        cluster.clone().replicate_put_bg(rel.clone(), abs.clone());
+    }
     tracing::info!(kind, path = %rel, size, "s3 object written");
 
     let meta = tokio::fs::metadata(&abs).await.ok();
@@ -332,6 +348,35 @@ async fn put_object(
         .header(header::ETAG, etag)
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn post_object(
+    State(st): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    let auth = match authorize(&st, &uri, &headers, "POST") {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = bucket_ok(&auth, &bucket, uri.path()) {
+        return r;
+    }
+    let (abs, rel) = match paths::resolve_nonroot(&st.root, &key) {
+        Ok(v) => v,
+        Err(e) => return xml_error(StatusCode::BAD_REQUEST, "InvalidRequest", &e.message, uri.path()),
+    };
+    let q = uri.query().unwrap_or("");
+    if multipart::query_param(q, "uploads").is_some() {
+        return multipart::create_multipart(&st, &bucket, &rel, &uri).await;
+    }
+    if let Some(uid) = multipart::query_param(q, "uploadId") {
+        return multipart::complete_multipart(&st, &bucket, &abs, &rel, &uid, body, &headers, &uri)
+            .await;
+    }
+    xml_error(StatusCode::BAD_REQUEST, "InvalidRequest", "unsupported POST operation", uri.path())
 }
 
 async fn delete_object(
@@ -351,6 +396,11 @@ async fn delete_object(
         Ok(v) => v,
         Err(e) => return xml_error(StatusCode::BAD_REQUEST, "InvalidRequest", &e.message, uri.path()),
     };
+    if let Some(q) = uri.query() {
+        if let Some(uid) = multipart::query_param(q, "uploadId") {
+            return multipart::abort_multipart(&st, &uid, &uri).await;
+        }
+    }
     let meta = match tokio::fs::metadata(&abs).await {
         Ok(m) => m,
         Err(_) => {
