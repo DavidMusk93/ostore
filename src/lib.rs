@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod pack;
 pub mod paths;
 pub mod range;
+pub mod resilience;
 pub mod routes;
 pub mod s3;
 pub mod ui;

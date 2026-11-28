@@ -52,6 +52,7 @@ pub struct GDriveClient {
     metadata_cache: Arc<RwLock<HashMap<String, (Instant, GDriveFileMeta)>>>,
     dir_listing_cache: Arc<RwLock<HashMap<String, (Instant, Vec<GDriveFileMeta>)>>>,
     upload_semaphore: Arc<Semaphore>,
+    guard: crate::resilience::BackendGuard,
     auth_error: Arc<RwLock<Option<(String, Instant)>>>,
 }
 
@@ -119,6 +120,7 @@ impl GDriveClient {
             metadata_cache: Arc::new(RwLock::new(HashMap::new())),
             dir_listing_cache: Arc::new(RwLock::new(HashMap::new())),
             upload_semaphore: Arc::new(Semaphore::new(2)),
+            guard: crate::resilience::BackendGuard::gdrive_default(),
             auth_error: Arc::new(RwLock::new(None)),
         }
     }
@@ -185,10 +187,20 @@ impl GDriveClient {
     {
         let mut attempt = 0;
         let max_attempts = 5;
+        let is_io_op = op_name.contains("download")
+            || op_name.contains("stream")
+            || op_name.contains("upload")
+            || op_name.contains("patch");
+        let deadline = self.guard.timeout.deadline_for(if is_io_op {
+            crate::resilience::OpKind::Io
+        } else {
+            crate::resilience::OpKind::Meta
+        });
         loop {
             attempt += 1;
+            let _permit = self.guard.acquire().await?;
             let token = self.get_access_token().await?;
-            let req = make_builder(&token);
+            let req = make_builder(&token).timeout(deadline);
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
