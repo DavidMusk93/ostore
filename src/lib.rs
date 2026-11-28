@@ -244,6 +244,8 @@ pub struct AppState {
     pub feedback: Arc<routes::feedback::FeedbackStore>,
     /// S2 `cachey`-inspired 4 MiB paged read-through cache for L3 (Google Drive) objects.
     pub l3_cache: Arc<l3_cache::L3PageCache>,
+    /// Least-privilege scoped prefix tokens (`OSTORE_SCOPED_TOKENS`).
+    pub scoped_tokens: Arc<auth::ScopedTokenStore>,
 }
 
 impl AppState {
@@ -274,6 +276,7 @@ impl AppState {
         let dedup = Arc::new(dedup::DedupStore::new(root.clone()));
         let feedback = Arc::new(routes::feedback::FeedbackStore::load(&root));
         let l3_cache = Arc::new(l3_cache::L3PageCache::new(&root));
+        let scoped_tokens = Arc::new(auth::ScopedTokenStore::from_env());
         Ok(Self {
             webhooks: Arc::new(WebhookStore::load(&root, metrics.clone())),
             root,
@@ -293,6 +296,7 @@ impl AppState {
             dedup,
             feedback,
             l3_cache,
+            scoped_tokens,
         })
     }
 
