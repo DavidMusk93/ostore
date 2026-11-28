@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod auth_otp;
+pub mod backend;
 pub mod cluster;
 pub mod config;
 pub mod content_type;
