@@ -304,6 +304,7 @@ pub struct ClusterManager {
     root: PathBuf,
     cache: Arc<crate::ChecksumCache>,
     metrics: Arc<RwLock<Option<Arc<crate::metrics::Metrics>>>>,
+    dedup: Arc<RwLock<Option<Arc<crate::dedup::DedupStore>>>>,
 }
 
 struct SyncGuard {
@@ -397,12 +398,18 @@ impl ClusterManager {
             root,
             cache,
             metrics: Arc::new(RwLock::new(None)),
+            dedup: Arc::new(RwLock::new(None)),
         }
     }
 
     pub async fn set_metrics(&self, metrics: Arc<crate::metrics::Metrics>) {
         let mut lock = self.metrics.write().await;
         *lock = Some(metrics);
+    }
+
+    pub async fn set_dedup(&self, dedup: Arc<crate::dedup::DedupStore>) {
+        let mut lock = self.dedup.write().await;
+        *lock = Some(dedup);
     }
 
     pub async fn get_metrics(&self) -> Option<Arc<crate::metrics::Metrics>> {
@@ -861,11 +868,23 @@ impl ClusterManager {
         Self::matches_prefixes(&prefixes, rel_path)
     }
 
-    /// Delete the local L2 copy of an object that is confirmed present in Google Drive L3.
+    /// Delete the local L2 copy (and any orphaned CAS dedup hardlink) of an object
+    /// that is confirmed present in Google Drive L3.
     async fn offload_local_file(&self, rel_path: &str, abs_path: &Path) {
         let size = tokio::fs::metadata(abs_path).await.map(|m| m.len()).unwrap_or(0);
         match tokio::fs::remove_file(abs_path).await {
             Ok(()) => {
+                if let Some(dedup) = self.dedup.read().await.clone() {
+                    let report = dedup.gc().await;
+                    if report.removed > 0 {
+                        tracing::info!(
+                            path = %rel_path,
+                            cas_removed = report.removed,
+                            cas_bytes_freed = report.bytes_freed,
+                            "reclaimed orphaned CAS blob(s) after L2 offload"
+                        );
+                    }
+                }
                 tracing::info!(
                     path = %rel_path,
                     bytes_freed = size,

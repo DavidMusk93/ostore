@@ -58,6 +58,7 @@ async fn main() {
     };
     if let Some(cluster) = &cluster_mgr {
         cluster.set_metrics(state.metrics.clone()).await;
+        cluster.set_dedup(state.dedup.clone()).await;
         tracing::info!("Cluster control plane enabled");
     }
     if state.s3.is_some() {
