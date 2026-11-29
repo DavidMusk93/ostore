@@ -530,20 +530,44 @@ impl ClusterManager {
                             if !node.token.is_empty() {
                                 req = req.header("Authorization", format!("Bearer {}", node.token));
                             }
-                            if let Ok(m_resp) = req.send().await {
-                                if let Ok(text) = m_resp.text().await {
-                                    for line in text.lines() {
-                                        if let Some(rest) = line.strip_prefix("ostore_root_disk_total_bytes ") {
-                                            if let Ok(v) = rest.trim().parse::<u64>() {
-                                                total = v;
-                                            }
-                                        } else if let Some(rest) = line.strip_prefix("ostore_root_disk_available_bytes ") {
-                                            if let Ok(v) = rest.trim().parse::<u64>() {
-                                                avail = v;
+                            // Disk stats are part of health: a peer that rejects our token
+                            // (401) or fails /api/metrics must not show up as healthy with 0 B.
+                            let metrics_err = match req.send().await {
+                                Ok(m_resp) if m_resp.status().is_success() => match m_resp.text().await {
+                                    Ok(text) => {
+                                        for line in text.lines() {
+                                            if let Some(rest) = line.strip_prefix("ostore_root_disk_total_bytes ") {
+                                                if let Ok(v) = rest.trim().parse::<u64>() {
+                                                    total = v;
+                                                }
+                                            } else if let Some(rest) = line.strip_prefix("ostore_root_disk_available_bytes ") {
+                                                if let Ok(v) = rest.trim().parse::<u64>() {
+                                                    avail = v;
+                                                }
                                             }
                                         }
+                                        None
                                     }
-                                }
+                                    Err(e) => Some(format!("metrics body: {e}")),
+                                },
+                                Ok(m_resp) => Some(format!("metrics HTTP {}", m_resp.status())),
+                                Err(e) => Some(format!("metrics: {e}")),
+                            };
+                            if let Some(err) = metrics_err {
+                                tracing::warn!(node = %node.id, error = %err, "cluster probe: /api/metrics failed");
+                                return NodeStatus {
+                                    id: node.id.clone(),
+                                    name: node.name.clone(),
+                                    url: node.url.clone(),
+                                    is_local: false,
+                                    healthy: false,
+                                    rtt_ms: Some(rtt),
+                                    disk_total_bytes: 0,
+                                    disk_available_bytes: 0,
+                                    last_seen: Some(Utc::now()),
+                                    error: Some(err),
+                                    node_type: node.node_type.clone(),
+                                };
                             }
 
                             NodeStatus {

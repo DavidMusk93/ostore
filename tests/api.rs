@@ -1434,6 +1434,15 @@ async fn dedup_links_identical_uploads_across_envs_and_gc_reclaims() {
     let r2 = f.app.clone().oneshot(req("DELETE", "/api/files/sync/v1/attach/abc.bin")).await.unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
 
+    // Deletes go to the trash, which still holds a hardlink; purge it first.
+    let trash = body_json(f.app.clone().oneshot(req("GET", "/api/trash")).await.unwrap()).await;
+    assert_eq!(trash["entries"].as_array().unwrap().len(), 2);
+    for e in trash["entries"].as_array().unwrap() {
+        let id = e["id"].as_str().unwrap();
+        let r = f.app.clone().oneshot(req("DELETE", &format!("/api/trash/{id}"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
     // Trigger GC (idempotent even if opportunistic delete-time GC already freed it).
     let gc = body_json(f.app.clone().oneshot(req("POST", "/api/dedup/gc")).await.unwrap()).await;
     assert!(gc["removed"].as_u64().is_some());
@@ -1892,4 +1901,43 @@ async fn agent_feedback_crud_persistence_and_error_help_header() {
     assert_eq!(del.status(), StatusCode::OK);
     let list_end = body_json(f.app.clone().oneshot(req("GET", "/api/feedback")).await.unwrap()).await;
     assert_eq!(list_end["total"], 0);
+}
+
+#[tokio::test]
+async fn delete_moves_to_trash_and_restore_brings_it_back() {
+    let f = fixture();
+    put_file(&f.app, "proj/docs/a.txt", b"alpha").await;
+    put_file(&f.app, "proj/b.txt", b"beta").await;
+
+    let resp = f.app.clone().oneshot(req("DELETE", "/api/files/proj?recursive=1")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let id = body["trash_id"].as_str().expect("trash id").to_string();
+    assert!(!f._root.path().join("proj").exists());
+
+    let trash = body_json(f.app.clone().oneshot(req("GET", "/api/trash")).await.unwrap()).await;
+    assert_eq!(trash["enabled"], true);
+    assert_eq!(trash["entries"][0]["path"], "proj");
+    assert_eq!(trash["entries"][0]["is_dir"], true);
+    assert_eq!(trash["entries"][0]["size"], 9);
+
+    // The trash is not visible as an object path.
+    let r = f.app.clone().oneshot(req("GET", "/api/list?path=.ostore/trash")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = f.app.clone().oneshot(req("POST", &format!("/api/trash/{id}/restore"))).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(std::fs::read(f._root.path().join("proj/docs/a.txt")).unwrap(), b"alpha");
+    let trash = body_json(f.app.clone().oneshot(req("GET", "/api/trash")).await.unwrap()).await;
+    assert!(trash["entries"].as_array().unwrap().is_empty());
+
+    // Restoring onto an occupied path is refused.
+    let resp = f.app.clone().oneshot(req("DELETE", "/api/files/proj/b.txt")).await.unwrap();
+    let id = body_json(resp).await["trash_id"].as_str().unwrap().to_string();
+    put_file(&f.app, "proj/b.txt", b"new").await;
+    let r = f.app.clone().oneshot(req("POST", &format!("/api/trash/{id}/restore"))).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+
+    let r = f.app.clone().oneshot(req("DELETE", "/api/trash/does-not-exist")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

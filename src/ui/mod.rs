@@ -1317,6 +1317,10 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
             <span class="btn-text-full">Sync Current Directory</span>
             <span class="btn-text-short">Sync</span>
           </button>
+          <button class="btn" onclick="openTrashModal()" title="Recently deleted items (restorable)">
+            <span class="btn-text-full">Trash</span>
+            <span class="btn-text-short">Trash</span>
+          </button>
           <button class="btn" onclick="openMkdir()">
             <span class="btn-text-full">New Folder</span>
             <span class="btn-text-short">Folder</span>
@@ -1403,6 +1407,19 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
         <button class="btn" onclick="closeTokenModal()">Cancel</button>
         <button class="btn btn-primary" onclick="saveToken()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Trash Modal -->
+  <div class="backdrop" id="trashModal" onclick="if(event.target === this) closeTrashModal()">
+    <div class="dialog-box" style="max-width: 760px; width: 94vw;">
+      <h3>Trash</h3>
+      <p style="font-size: 0.82rem; color: var(--ink-secondary); margin-bottom: 12px;" id="trashSummary">Loading…</p>
+      <div id="trashList" style="max-height: 60vh; overflow-y: auto;"></div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
+        <button class="btn" onclick="loadTrash()">Refresh</button>
+        <button class="btn" onclick="closeTrashModal()">Close</button>
       </div>
     </div>
   </div>
@@ -2649,6 +2666,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     function closeAllModals() {
       document.getElementById('totpSetupModal').style.display = 'none';
       document.getElementById('tokenModal').style.display = 'none';
+      document.getElementById('trashModal').style.display = 'none';
       document.getElementById('folderDetailModal').style.display = 'none';
       document.getElementById('clusterSyncModal').style.display = 'none';
       document.getElementById('fileTopoModal').style.display = 'none';
@@ -4549,15 +4567,81 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     const copySHA = copyMD5;
 
     async function deleteItem(path, isDir) {
-      if (!confirm(`Delete ${isDir ? 'folder' : 'file'} "${path}"?`)) return;
+      const warn = 'The delete is replicated to all cluster nodes. Items stay in Trash (restorable) until retention expires.';
+      if (isDir) {
+        const name = path.split('/').filter(Boolean).pop() || path;
+        const typed = prompt(`DANGER: delete folder \"${path}\" and EVERYTHING inside it.\n${warn}\n\nType the folder name (${name}) to confirm:`);
+        if (typed === null) return;
+        if (typed.trim() !== name) { showToast('Name did not match; nothing was deleted'); return; }
+      } else if (!confirm(`Delete file \"${path}\"?\n\n${warn}`)) {
+        return;
+      }
       const res = await api(`/api/files/${path}${isDir ? '?recursive=1' : ''}`, { method: 'DELETE' });
       if (res.ok) {
+        const body = await res.json().catch(() => ({}));
         dirCache.delete(currentPath);
         dirCache.delete(path);
-        showToast('Deleted successfully');
+        showToast(body.trash_id ? 'Moved to Trash (open Trash to restore)' : 'Deleted permanently');
         loadDirectory(currentPath, false);
         scheduleTopologyReload(100);
+      } else {
+        const body = await res.json().catch(() => ({}));
+        showToast(`Delete failed: ${body.error || res.status}`);
       }
+    }
+
+    function openTrashModal() {
+      document.getElementById('trashModal').style.display = 'flex';
+      loadTrash();
+    }
+
+    function closeTrashModal() {
+      document.getElementById('trashModal').style.display = 'none';
+    }
+
+    async function loadTrash() {
+      const summary = document.getElementById('trashSummary');
+      const list = document.getElementById('trashList');
+      const res = await api('/api/trash');
+      if (!res.ok) { summary.textContent = `Failed to load trash (${res.status})`; return; }
+      const data = await res.json();
+      if (!data.enabled) {
+        summary.textContent = 'Trash is disabled (OSTORE_TRASH_DAYS=0): deletes are permanent.';
+      } else {
+        summary.textContent = `${data.entries.length} item(s) · ${formatBytes(data.total_bytes)} · kept ${data.retention_days} day(s), then permanently removed.`;
+      }
+      if (!data.entries.length) { list.innerHTML = '<div style="padding: 16px; color: var(--ink-secondary);">Trash is empty.</div>'; return; }
+      list.innerHTML = data.entries.map(e => `
+        <div style="display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid var(--border, #eee);">
+          <div style="flex: 1; min-width: 0;">
+            <div style="font-family: var(--font-mono); font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(e.path)}">${e.is_dir ? '📁 ' : ''}${escapeHtml(e.path)}</div>
+            <div style="font-size: 0.72rem; color: var(--ink-secondary);">${formatBytes(e.size)} · deleted ${new Date(e.deleted_at).toLocaleString()}${e.expires_at ? ' · expires ' + new Date(e.expires_at).toLocaleString() : ''}</div>
+          </div>
+          <button class="btn" style="height: 26px; font-size: 0.76rem;" onclick="restoreTrash('${escapeJs(e.id)}', '${escapeJs(e.path)}')">Restore</button>
+          <button class="btn btn-delete" style="height: 26px; font-size: 0.76rem;" onclick="purgeTrash('${escapeJs(e.id)}', '${escapeJs(e.path)}')">Delete forever</button>
+        </div>`).join('');
+    }
+
+    async function restoreTrash(id, path) {
+      const res = await api(`/api/trash/${id}/restore`, { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast(`Restored ${path}`);
+        dirCache.clear();
+        loadDirectory(currentPath, false);
+        scheduleTopologyReload(100);
+      } else {
+        showToast(`Restore failed: ${body.error || res.status}`);
+      }
+      loadTrash();
+    }
+
+    async function purgeTrash(id, path) {
+      if (!confirm(`Permanently delete \"${path}\" from Trash?\n\nThis CANNOT be undone.`)) return;
+      const res = await api(`/api/trash/${id}`, { method: 'DELETE' });
+      const body = await res.json().catch(() => ({}));
+      showToast(res.ok ? 'Permanently deleted' : `Failed: ${body.error || res.status}`);
+      loadTrash();
     }
 
     async function openMkdir() {

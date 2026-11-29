@@ -22,6 +22,7 @@ pub mod range;
 pub mod resilience;
 pub mod routes;
 pub mod s3;
+pub mod trash;
 pub mod ui;
 pub mod webhooks;
 
@@ -247,6 +248,8 @@ pub struct AppState {
     pub l3_cache: Arc<l3_cache::L3PageCache>,
     /// Least-privilege scoped prefix tokens (`OSTORE_SCOPED_TOKENS`).
     pub scoped_tokens: Arc<auth::ScopedTokenStore>,
+    /// Soft-delete trash (`.ostore/trash/`, retention `OSTORE_TRASH_DAYS`).
+    pub trash: Arc<trash::Trash>,
 }
 
 impl AppState {
@@ -278,6 +281,7 @@ impl AppState {
         let feedback = Arc::new(routes::feedback::FeedbackStore::load(&root));
         let l3_cache = Arc::new(l3_cache::L3PageCache::new(&root));
         let scoped_tokens = Arc::new(auth::ScopedTokenStore::from_env());
+        let trash = Arc::new(trash::Trash::from_env(&root));
         Ok(Self {
             webhooks: Arc::new(WebhookStore::load(&root, metrics.clone())),
             root,
@@ -298,6 +302,7 @@ impl AppState {
             feedback,
             l3_cache,
             scoped_tokens,
+            trash,
         })
     }
 
@@ -318,6 +323,33 @@ impl AppState {
     }
 
     /// Invalidate directory size cache ancestors and cluster topology cache.
+    /// Delete the file at `abs` or the whole directory tree at `abs`.
+    ///
+    /// When the trash is on, this moves the data into `.ostore/trash/` and
+    /// returns the entry. When it is off, data is unlinked permanently and
+    /// orphaned CAS blobs are collected. Caches are invalidated either way.
+    pub async fn remove_object(&self, abs: &Path, rel: &str, is_dir: bool) -> io::Result<Option<trash::TrashEntry>> {
+        let cached_sha = if is_dir { None } else { self.checksum_cache.get_cached_sha256(abs).await };
+        let result = if self.trash.enabled() {
+            self.trash.move_in(abs, rel, is_dir).await.map(Some)
+        } else if is_dir {
+            tokio::fs::remove_dir_all(abs).await.map(|_| None)
+        } else {
+            tokio::fs::remove_file(abs).await.map(|_| None)
+        };
+        if !is_dir {
+            self.checksum_cache.invalidate(abs).await;
+        }
+        self.invalidate_caches(abs).await;
+        let entry = result?;
+        if entry.is_none() {
+            if let Some(sha) = cached_sha {
+                self.dedup.maybe_gc_hash(&sha).await;
+            }
+        }
+        Ok(entry)
+    }
+
     pub async fn invalidate_caches(&self, abs: &Path) {
         self.dir_size_cache.invalidate_ancestors(abs, &self.root).await;
         if let Some(cluster) = &self.cluster {

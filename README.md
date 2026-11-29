@@ -20,6 +20,7 @@ Environment variables:
 | `OSTORE_TOKEN` | (required) | Bearer token for all `/api` requests. |
 | `OSTORE_HOST` | `127.0.0.1` | Bind address. |
 | `OSTORE_PORT` | `8781` | Bind port. |
+| `OSTORE_TRASH_DAYS` | `7` | Days deleted objects stay restorable in `.ostore/trash/` (`0` = permanent deletes). |
 | `OSTORE_S3_ACCESS_KEY` | (unset) | Access key ID for the [S3 read surface](#s3-read-surface). Setting it (with the secret) enables the surface. |
 | `OSTORE_S3_SECRET_KEY` | (unset) | Secret access key. Must be set together with the access key. |
 | `OSTORE_S3_REGION` | any | When set, only SigV4 scopes naming this region are accepted. |
@@ -95,7 +96,10 @@ are rejected with `400 BAD_PATH`.
 | POST | `/api/batch` | `{"objects":[{"path","data_b64","content_type"?}]}` — write ≤256 small objects (≤16 MiB decoded) in one request (see [Batch writes](#batch-writes)). |
 | GET/HEAD | `/api/files/{path}` | Download or metadata probe; supports `Range`, `If-Range`, strong `ETag`, `Last-Modified`, and cached `X-Checksum-Sha256`/`Md5`. Never gzip-compressed so `Content-Length` is always exact. |
 | GET | `/api/thumb/{path}?w=` | JPEG thumbnail of an image (see [Thumbnails](#thumbnails)). |
-| DELETE | `/api/files/{path}?recursive=` | Delete file, or dir if empty (or `recursive=1`). |
+| DELETE | `/api/files/{path}?recursive=` | Delete file, or dir if empty (or `recursive=1`). Data moves to the trash; the response includes `trash_id`. |
+| GET | `/api/trash` | List trash entries (path, size, deleted/expiry time). |
+| POST | `/api/trash/{id}/restore` | Restore an entry to its original path (409 if occupied); re-replicates to peers. |
+| DELETE | `/api/trash/{id}` | Permanently delete one trash entry and GC its CAS blobs. |
 | POST | `/api/mkdir` | `{"path"}` — mkdir -p, idempotent. |
 | POST | `/api/move` | `{"from","to"}` — rename/move. |
 | GET | `/api/events?since=&replay=&prefix=` | SSE stream; resumable by event id, optionally filtered to a path prefix (see [Events](#events)). |
@@ -481,6 +485,18 @@ aws --endpoint-url http://127.0.0.1:8781 s3api head-object --bucket media --key 
 aws --endpoint-url http://127.0.0.1:8781 s3api get-object --bucket media --key videos/clip.mp4 \
   --range bytes=0-1048575 part.bin
 ```
+
+## Trash (soft delete)
+
+`DELETE /api/files/...` and S3 `DeleteObject` do not unlink data. They rename it
+into `<root>/.ostore/trash/<id>/`, which is atomic and costs nothing even for
+large trees. Entries stay restorable for `OSTORE_TRASH_DAYS` (default 7). After
+that, an hourly sweep removes them permanently and runs CAS GC. The trash sits
+inside `.ostore/`, so listings, sync, and dedup scans never see it. Deletes
+still replicate to peers, and each peer trashes its own copy. Space is freed
+only when an entry is purged or expires. The web UI asks you to type the folder
+name before a recursive delete, and has a **Trash** view for restoring entries
+or deleting them permanently.
 
 ## Durability
 

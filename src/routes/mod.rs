@@ -11,6 +11,7 @@ pub mod files;
 pub mod help;
 pub mod list;
 pub mod thumb;
+pub mod trash;
 pub mod uploads;
 pub mod webhooks;
 
@@ -101,6 +102,9 @@ pub fn build_router(state: AppState) -> Router {
         // Batch of small objects as base64 JSON: its own limit (16 MiB decoded
         // => ~21.3 MiB base64 + framing), well above the 2 MB default.
         .route("/batch", post(batch::batch_put).layer(DefaultBodyLimit::max(batch::MAX_BODY_BYTES)))
+        .route("/trash", get(trash::list))
+        .route("/trash/{id}", delete(trash::purge))
+        .route("/trash/{id}/restore", post(trash::restore))
         .route("/mkdir", post(files::mkdir))
         .route("/move", post(files::mv))
         .route("/events", get(events::sse))
