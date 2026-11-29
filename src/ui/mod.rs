@@ -1411,10 +1411,36 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Trash Modal -->
+  <!-- Delete Confirmation Modal -->
+  <div class="backdrop" id="deleteConfirmModal" onclick="if(event.target === this) closeDeleteConfirmModal()">
+    <div class="dialog-box" style="max-width: 480px; width: 92vw;">
+      <h3 style="color: var(--danger, #dc2626);" id="delConfirmTitle">Confirm Delete</h3>
+      <p style="font-size: 0.84rem; margin: 8px 0;" id="delConfirmDesc"></p>
+      <div style="font-family: var(--font-mono); font-size: 0.8rem; padding: 8px 10px; background: var(--surface-2, #f5f5f5); border-radius: 6px; word-break: break-all; margin-bottom: 12px;" id="delConfirmPath"></div>
+      <p style="font-size: 0.78rem; color: var(--ink-secondary); margin-bottom: 12px;">
+        Local copies on cluster nodes are removed immediately to save disk space. Replicated Google Drive copies are moved to Google Drive Trash.
+      </p>
+      <div id="delConfirmFolderBox" style="display: none; margin-bottom: 12px;">
+        <label style="display: block; font-size: 0.78rem; color: var(--ink-secondary); margin-bottom: 6px;">
+          Type <strong id="delConfirmExpected"></strong> to confirm recursive folder deletion:
+        </label>
+        <input type="text" id="delConfirmInput" class="search-input" style="width: 100%;" oninput="onDeleteConfirmInput()" autocomplete="off">
+      </div>
+      <label id="delConfirmCheckBox" style="display: none; align-items: center; gap: 8px; font-size: 0.82rem; margin-bottom: 12px; cursor: pointer;">
+        <input type="checkbox" id="delConfirmCheck" onchange="onDeleteConfirmInput()">
+        <span>I understand this deletes the local copy immediately</span>
+      </label>
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
+        <button class="btn" onclick="closeDeleteConfirmModal()">Cancel</button>
+        <button class="btn btn-delete" id="delConfirmBtn" onclick="executeConfirmedDelete()" disabled>Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Trash Modal (Google Drive Trash) -->
   <div class="backdrop" id="trashModal" onclick="if(event.target === this) closeTrashModal()">
     <div class="dialog-box" style="max-width: 760px; width: 94vw;">
-      <h3>Trash</h3>
+      <h3>Google Drive Trash</h3>
       <p style="font-size: 0.82rem; color: var(--ink-secondary); margin-bottom: 12px;" id="trashSummary">Loading…</p>
       <div id="trashList" style="max-height: 60vh; overflow-y: auto;"></div>
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
@@ -2666,6 +2692,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     function closeAllModals() {
       document.getElementById('totpSetupModal').style.display = 'none';
       document.getElementById('tokenModal').style.display = 'none';
+      document.getElementById('deleteConfirmModal').style.display = 'none';
       document.getElementById('trashModal').style.display = 'none';
       document.getElementById('folderDetailModal').style.display = 'none';
       document.getElementById('clusterSyncModal').style.display = 'none';
@@ -4566,22 +4593,61 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     }
     const copySHA = copyMD5;
 
-    async function deleteItem(path, isDir) {
-      const warn = 'The delete is replicated to all cluster nodes. Items stay in Trash (restorable) until retention expires.';
+    let pendingDelete = null;
+
+    function deleteItem(path, isDir) {
+      const name = path.split('/').filter(Boolean).pop() || path;
+      pendingDelete = { path, isDir, name };
+      document.getElementById('delConfirmTitle').textContent = isDir ? 'Delete Folder (Recursive)' : 'Delete File';
+      document.getElementById('delConfirmDesc').textContent = isDir
+        ? 'This will delete the folder and ALL files inside it:'
+        : 'This will delete the following file:';
+      document.getElementById('delConfirmPath').textContent = path;
+      const folderBox = document.getElementById('delConfirmFolderBox');
+      const checkBox = document.getElementById('delConfirmCheckBox');
+      const input = document.getElementById('delConfirmInput');
+      const check = document.getElementById('delConfirmCheck');
+      input.value = '';
+      check.checked = false;
       if (isDir) {
-        const name = path.split('/').filter(Boolean).pop() || path;
-        const typed = prompt(`DANGER: delete folder \"${path}\" and EVERYTHING inside it.\n${warn}\n\nType the folder name (${name}) to confirm:`);
-        if (typed === null) return;
-        if (typed.trim() !== name) { showToast('Name did not match; nothing was deleted'); return; }
-      } else if (!confirm(`Delete file \"${path}\"?\n\n${warn}`)) {
-        return;
+        folderBox.style.display = 'block';
+        checkBox.style.display = 'none';
+        document.getElementById('delConfirmExpected').textContent = name;
+      } else {
+        folderBox.style.display = 'none';
+        checkBox.style.display = 'flex';
       }
+      document.getElementById('delConfirmBtn').disabled = true;
+      document.getElementById('deleteConfirmModal').style.display = 'flex';
+      if (isDir) setTimeout(() => input.focus(), 50);
+    }
+
+    function onDeleteConfirmInput() {
+      if (!pendingDelete) return;
+      const btn = document.getElementById('delConfirmBtn');
+      if (pendingDelete.isDir) {
+        btn.disabled = document.getElementById('delConfirmInput').value.trim() !== pendingDelete.name;
+      } else {
+        btn.disabled = !document.getElementById('delConfirmCheck').checked;
+      }
+    }
+
+    function closeDeleteConfirmModal() {
+      document.getElementById('deleteConfirmModal').style.display = 'none';
+      pendingDelete = null;
+    }
+
+    async function executeConfirmedDelete() {
+      if (!pendingDelete) return;
+      const { path, isDir } = pendingDelete;
+      const btn = document.getElementById('delConfirmBtn');
+      btn.disabled = true;
       const res = await api(`/api/files/${path}${isDir ? '?recursive=1' : ''}`, { method: 'DELETE' });
+      closeDeleteConfirmModal();
       if (res.ok) {
-        const body = await res.json().catch(() => ({}));
         dirCache.delete(currentPath);
         dirCache.delete(path);
-        showToast(body.trash_id ? 'Moved to Trash (open Trash to restore)' : 'Deleted permanently');
+        showToast('Deleted locally (GDrive copy moved to Trash)');
         loadDirectory(currentPath, false);
         scheduleTopologyReload(100);
       } else {
@@ -4606,29 +4672,27 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
       if (!res.ok) { summary.textContent = `Failed to load trash (${res.status})`; return; }
       const data = await res.json();
       if (!data.enabled) {
-        summary.textContent = 'Trash is disabled (OSTORE_TRASH_DAYS=0): deletes are permanent.';
+        summary.textContent = 'Google Drive is not connected; Trash is unavailable (no local disk is used for trash).';
       } else {
-        summary.textContent = `${data.entries.length} item(s) · ${formatBytes(data.total_bytes)} · kept ${data.retention_days} day(s), then permanently removed.`;
+        summary.textContent = `${data.entries.length} item(s) in Google Drive Trash · ${formatBytes(data.total_bytes)} · ~${data.retention_days} days Google Drive TTL (0 local disk used).`;
       }
-      if (!data.entries.length) { list.innerHTML = '<div style="padding: 16px; color: var(--ink-secondary);">Trash is empty.</div>'; return; }
+      if (!data.entries.length) { list.innerHTML = '<div style="padding: 16px; color: var(--ink-secondary);">Google Drive Trash is empty.</div>'; return; }
       list.innerHTML = data.entries.map(e => `
         <div style="display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid var(--border, #eee);">
           <div style="flex: 1; min-width: 0;">
-            <div style="font-family: var(--font-mono); font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(e.path)}">${e.is_dir ? '📁 ' : ''}${escapeHtml(e.path)}</div>
-            <div style="font-size: 0.72rem; color: var(--ink-secondary);">${formatBytes(e.size)} · deleted ${new Date(e.deleted_at).toLocaleString()}${e.expires_at ? ' · expires ' + new Date(e.expires_at).toLocaleString() : ''}</div>
+            <div style="font-family: var(--font-mono); font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(e.name)}">${e.is_dir ? '📁 ' : ''}${escapeHtml(e.name)}</div>
+            <div style="font-size: 0.72rem; color: var(--ink-secondary);">${formatBytes(e.size)}${e.trashed_at ? ' · trashed ' + new Date(e.trashed_at).toLocaleString() : ''}</div>
           </div>
-          <button class="btn" style="height: 26px; font-size: 0.76rem;" onclick="restoreTrash('${escapeJs(e.id)}', '${escapeJs(e.path)}')">Restore</button>
-          <button class="btn btn-delete" style="height: 26px; font-size: 0.76rem;" onclick="purgeTrash('${escapeJs(e.id)}', '${escapeJs(e.path)}')">Delete forever</button>
+          <button class="btn" style="height: 26px; font-size: 0.76rem;" onclick="restoreTrash('${escapeJs(e.id)}', '${escapeJs(e.name)}')">Restore to GDrive</button>
+          <button class="btn btn-delete" style="height: 26px; font-size: 0.76rem;" onclick="purgeTrash('${escapeJs(e.id)}', '${escapeJs(e.name)}')">Delete forever</button>
         </div>`).join('');
     }
 
-    async function restoreTrash(id, path) {
+    async function restoreTrash(id, name) {
       const res = await api(`/api/trash/${id}/restore`, { method: 'POST' });
       const body = await res.json().catch(() => ({}));
       if (res.ok) {
-        showToast(`Restored ${path}`);
-        dirCache.clear();
-        loadDirectory(currentPath, false);
+        showToast(`Restored ${name} in Google Drive`);
         scheduleTopologyReload(100);
       } else {
         showToast(`Restore failed: ${body.error || res.status}`);
@@ -4636,11 +4700,11 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
       loadTrash();
     }
 
-    async function purgeTrash(id, path) {
-      if (!confirm(`Permanently delete \"${path}\" from Trash?\n\nThis CANNOT be undone.`)) return;
+    async function purgeTrash(id, name) {
+      if (!confirm(`Permanently delete \"${name}\" from Google Drive Trash?\n\nThis CANNOT be undone.`)) return;
       const res = await api(`/api/trash/${id}`, { method: 'DELETE' });
       const body = await res.json().catch(() => ({}));
-      showToast(res.ok ? 'Permanently deleted' : `Failed: ${body.error || res.status}`);
+      showToast(res.ok ? 'Permanently deleted from Google Drive' : `Failed: ${body.error || res.status}`);
       loadTrash();
     }
 

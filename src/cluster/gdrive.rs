@@ -33,6 +33,15 @@ pub struct GDriveConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GDriveTrashItem {
+    pub id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub trashed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GDriveFileMeta {
     pub id: String,
     pub name: String,
@@ -103,6 +112,8 @@ struct DriveFileItem {
     md5_checksum: Option<String>,
     #[serde(rename = "modifiedTime")]
     modified_time: Option<String>,
+    #[serde(rename = "trashedTime")]
+    trashed_time: Option<String>,
 }
 
 impl GDriveClient {
@@ -801,24 +812,38 @@ impl GDriveClient {
         Ok(meta)
     }
 
-    /// Delete a file from Google Drive if exists.
+    /// Move a file or folder to Google Drive Trash (`trashed = true`) instead of
+    /// permanently deleting it, so Google Drive acts as the cluster recovery TTL.
     pub async fn delete_file(&self, rel_path: &str) -> Result<(), String> {
         let rel_path = rel_path.trim_matches('/').to_string();
         if let Some(existing) = self.get_file_metadata(&rel_path).await? {
             let url = format!("{GDRIVE_API_BASE}/files/{}", existing.id);
             let resp = self
-                .execute_with_retry("delete gdrive file", |token| {
+                .execute_with_retry("trash gdrive file", |token| {
                     self.client
-                        .delete(&url)
+                        .patch(&url)
                         .header("Authorization", format!("Bearer {token}"))
+                        .json(&serde_json::json!({ "trashed": true }))
                 })
                 .await?;
 
             if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-                return Err(format!("delete gdrive file HTTP {}", resp.status()));
+                return Err(format!("trash gdrive file HTTP {}", resp.status()));
             }
 
-            self.metadata_cache.write().await.remove(&rel_path);
+            {
+                let mut mlock = self.metadata_cache.write().await;
+                mlock.remove(&rel_path);
+                if existing.is_dir {
+                    let prefix = format!("{rel_path}/");
+                    mlock.retain(|k, _| !k.starts_with(&prefix));
+                }
+            }
+            if existing.is_dir {
+                let mut flock = self.folder_id_cache.write().await;
+                let prefix = format!("{rel_path}/");
+                flock.retain(|k, _| k != &rel_path && !k.starts_with(&prefix));
+            }
             let parent_dir = rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             {
                 let mut dlock = self.dir_listing_cache.write().await;
@@ -826,7 +851,88 @@ impl GDriveClient {
                     let file_name = rel_path.rsplit('/').next().unwrap_or(&rel_path);
                     list.retain(|item| item.name != file_name);
                 }
+                if existing.is_dir {
+                    let prefix = format!("{rel_path}/");
+                    dlock.retain(|k, _| k != &rel_path && !k.starts_with(&prefix));
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// List items currently in Google Drive Trash (`trashed = true`).
+    pub async fn list_trashed(&self) -> Result<Vec<GDriveTrashItem>, String> {
+        let q = "trashed = true";
+        let url = format!(
+            "{GDRIVE_API_BASE}/files?q={}&fields=files(id,name,mimeType,size,modifiedTime,trashedTime)&pageSize=200",
+            urlencoding::encode(q)
+        );
+        let resp = self
+            .execute_with_retry("list gdrive trash", |token| {
+                self.client.get(&url).header("Authorization", format!("Bearer {token}"))
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!("list gdrive trash HTTP {}", resp.status()));
+        }
+        let fl: FileListResponse = resp.json().await.map_err(|e| e.to_string())?;
+        let mut items: Vec<GDriveTrashItem> = fl
+            .files
+            .into_iter()
+            .map(|f| {
+                let is_dir = f.mime_type.as_deref() == Some(FOLDER_MIME_TYPE);
+                let size = f.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let trashed_at = f
+                    .trashed_time
+                    .as_deref()
+                    .or(f.modified_time.as_deref())
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                GDriveTrashItem { id: f.id, name: f.name, is_dir, size, trashed_at }
+            })
+            .collect();
+        items.sort_by(|a, b| b.trashed_at.cmp(&a.trashed_at));
+        Ok(items)
+    }
+
+    /// Restore an item from Google Drive Trash (`trashed = false`).
+    pub async fn restore_trashed(&self, file_id: &str) -> Result<(), String> {
+        let url = format!("{GDRIVE_API_BASE}/files/{file_id}");
+        let resp = self
+            .execute_with_retry("restore gdrive trash", |token| {
+                self.client
+                    .patch(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .json(&serde_json::json!({ "trashed": false }))
+            })
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err("not found in Google Drive Trash".to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("restore gdrive trash HTTP {}", resp.status()));
+        }
+        self.folder_id_cache.write().await.clear();
+        self.metadata_cache.write().await.clear();
+        self.dir_listing_cache.write().await.clear();
+        Ok(())
+    }
+
+    /// Permanently delete an item from Google Drive Trash.
+    pub async fn purge_trashed(&self, file_id: &str) -> Result<(), String> {
+        let url = format!("{GDRIVE_API_BASE}/files/{file_id}");
+        let resp = self
+            .execute_with_retry("purge gdrive trash", |token| {
+                self.client
+                    .delete(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+            })
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err("not found in Google Drive Trash".to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("purge gdrive trash HTTP {}", resp.status()));
         }
         Ok(())
     }

@@ -416,6 +416,7 @@ impl ClusterManager {
         self.metrics.read().await.clone()
     }
 
+
     pub fn start_probe_loop(self: Arc<Self>, shutdown: CancellationToken) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));

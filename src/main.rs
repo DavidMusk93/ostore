@@ -93,29 +93,6 @@ async fn main() {
         );
     }
     let shutdown = state.shutdown.clone();
-    if state.trash.enabled() {
-        tracing::info!(retention_days = state.trash.retention_days(), "soft-delete trash enabled");
-        let trash = state.trash.clone();
-        let dedup = state.dedup.clone();
-        let stop = shutdown.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = interval.tick() => {
-                        let removed = trash.sweep_expired().await;
-                        if removed > 0 {
-                            let gc = dedup.gc().await;
-                            tracing::info!(removed, cas_freed = gc.removed, bytes_freed = gc.bytes_freed, "purged expired trash entries");
-                        }
-                    }
-                }
-            }
-        });
-    } else {
-        tracing::warn!("trash disabled (OSTORE_TRASH_DAYS=0): deletes are permanent");
-    }
     if let Some(cluster) = &state.cluster {
         cluster.clone().start_probe_loop(shutdown.clone());
     }

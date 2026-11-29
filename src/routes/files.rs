@@ -649,8 +649,7 @@ pub struct DeleteQuery {
 }
 
 /// DELETE /api/files/{*path}?recursive=<bool> — delete a file, or a dir only
-/// if empty unless recursive=1. Non-empty data goes to the trash (see
-/// [`crate::trash`]) when it is on, and stays restorable until retention runs out.
+/// if empty unless recursive=1.
 pub async fn delete_file(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -658,39 +657,34 @@ pub async fn delete_file(
 ) -> Result<Json<Value>, ApiError> {
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
     let meta = tokio::fs::metadata(&abs).await.map_err(|e| io_err(e, &rel))?;
-    let mut trashed = None;
     if meta.is_dir() {
-        let empty = tokio::fs::read_dir(&abs)
-            .await
-            .map_err(|e| io_err(e, &rel))?
-            .next_entry()
-            .await
-            .map_err(ApiError::internal)?
-            .is_none();
-        if empty {
-            tokio::fs::remove_dir(&abs).await.map_err(|e| io_err(e, &rel))?;
-            st.invalidate_caches(&abs).await;
-        } else if truthy(&q.recursive) {
-            trashed = st.remove_object(&abs, &rel, true).await.map_err(|e| io_err(e, &rel))?;
-        } else {
-            return Err(ApiError::conflict("DIR_NOT_EMPTY", format!("{rel} is not empty; pass recursive=1")));
+        if truthy(&q.recursive) {
+            tokio::fs::remove_dir_all(&abs).await.map_err(|e| io_err(e, &rel))?;
+        } else if let Err(e) = tokio::fs::remove_dir(&abs).await {
+            return Err(match e.kind() {
+                ErrorKind::NotFound => ApiError::not_found(&rel),
+                ErrorKind::DirectoryNotEmpty => {
+                    ApiError::conflict("DIR_NOT_EMPTY", format!("{rel} is not empty; pass recursive=1"))
+                }
+                _ => ApiError::internal(e),
+            });
         }
+        st.invalidate_caches(&abs).await;
     } else {
-        trashed = st.remove_object(&abs, &rel, false).await.map_err(|e| io_err(e, &rel))?;
+        let cached_sha = st.checksum_cache.get_cached_sha256(&abs).await;
+        st.checksum_cache.invalidate(&abs).await;
+        st.invalidate_caches(&abs).await;
+        tokio::fs::remove_file(&abs).await.map_err(|e| io_err(e, &rel))?;
+        if let Some(sha) = cached_sha {
+            st.dedup.maybe_gc_hash(&sha).await;
+        }
     }
     st.publish(events::DELETED, &rel, meta.is_dir(), None, None);
     if let Some(cluster) = &st.cluster {
         cluster.clone().replicate_delete_bg(rel.clone(), truthy(&q.recursive));
     }
-    match &trashed {
-        Some(e) => tracing::info!(path = %rel, trash_id = %e.id, "object moved to trash"),
-        None => tracing::info!(path = %rel, "object deleted"),
-    }
-    Ok(Json(json!({
-        "deleted": rel,
-        "trash_id": trashed.as_ref().map(|e| e.id.clone()),
-        "restorable_until": trashed.as_ref().and_then(|e| e.expires_at),
-    })))
+    tracing::info!(path = %rel, "object deleted");
+    Ok(Json(json!({ "deleted": rel })))
 }
 
 #[derive(Deserialize)]

@@ -414,8 +414,14 @@ async fn delete_object(
     if meta.is_dir() {
         return xml_error(StatusCode::CONFLICT, "AccessDenied", "cannot delete a directory without recursive delete", uri.path());
     }
-    if let Err(e) = st.remove_object(&abs, &rel, false).await {
+    let cached_sha = st.checksum_cache.get_cached_sha256(&abs).await;
+    if let Err(e) = tokio::fs::remove_file(&abs).await {
         return xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", &e.to_string(), uri.path());
+    }
+    st.checksum_cache.invalidate(&abs).await;
+    st.invalidate_caches(&abs).await;
+    if let Some(sha) = cached_sha {
+        st.dedup.maybe_gc_hash(&sha).await;
     }
     st.metrics.s3_deletes.fetch_add(1, Ordering::Relaxed);
     st.publish(events::DELETED, &rel, false, None, None);
