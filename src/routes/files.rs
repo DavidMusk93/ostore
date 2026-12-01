@@ -656,7 +656,34 @@ pub async fn delete_file(
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
-    let meta = tokio::fs::metadata(&abs).await.map_err(|e| io_err(e, &rel))?;
+    let meta = match tokio::fs::metadata(&abs).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(cluster) = &st.cluster {
+                if let Some(gdrive) = cluster.gdrive_client().await {
+                    match gdrive.get_file_metadata(&rel).await {
+                        Ok(Some(gmeta)) => {
+                            gdrive
+                                .delete_file(&rel)
+                                .await
+                                .map_err(|ge| ApiError::internal(format!("l3 gdrive delete error: {ge}")))?;
+                            st.invalidate_caches(&abs).await;
+                            st.publish(events::DELETED, &rel, gmeta.is_dir, None, None);
+                            cluster.invalidate_topology_cache().await;
+                            tracing::info!(path = %rel, "L3-only object deleted from Google Drive");
+                            return Ok(Json(json!({ "deleted": rel, "tier": "l3-gdrive" })));
+                        }
+                        Ok(None) => return Err(ApiError::not_found(&rel)),
+                        Err(ge) => {
+                            return Err(ApiError::internal(format!("l3 gdrive stat error: {ge}")));
+                        }
+                    }
+                }
+            }
+            return Err(ApiError::not_found(&rel));
+        }
+        Err(e) => return Err(ApiError::internal(e)),
+    };
     if meta.is_dir() {
         if truthy(&q.recursive) {
             tokio::fs::remove_dir_all(&abs).await.map_err(|e| io_err(e, &rel))?;
