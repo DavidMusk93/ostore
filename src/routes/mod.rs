@@ -10,7 +10,9 @@ pub mod feedback;
 pub mod files;
 pub mod help;
 pub mod list;
+pub mod retention;
 pub mod thumb;
+pub mod tokens;
 pub mod trash;
 pub mod uploads;
 pub mod webhooks;
@@ -18,7 +20,7 @@ pub mod webhooks;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{Response as HttpResponse, StatusCode, header};
 use axum::middleware;
-use axum::routing::{any, delete, get, patch, post, put};
+use axum::routing::{any, delete, get, head, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::compression::predicate::DefaultPredicate;
@@ -80,6 +82,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/feedback/{id}", patch(feedback::update).delete(feedback::delete))
         .route("/list", get(list::list))
         .route("/stat", get(list::stat))
+        .route("/freshness", get(list::freshness))
+        .route("/dir", delete(files::delete_dir))
+        .route("/prune", post(files::prune_dirs))
+        .route("/commit", post(files::commit_dir))
+        .route("/retention/apply", post(retention::apply))
+        .route("/tokens", post(tokens::create).get(tokens::list))
+        .route("/tokens/{id}", delete(tokens::revoke))
+        .route("/cas/{sha256}", head(dedup::head_cas))
+        .route(
+            "/cas/chunks/{sha256}",
+            put(dedup::put_chunk)
+                .head(dedup::head_chunk)
+                .layer(DefaultBodyLimit::max(crate::chunks::MAX_CHUNK_BYTES)),
+        )
+        .route("/cas/chunks/exists", post(dedup::chunks_exists))
         .route(
             "/files/{*path}",
             put(files::put_file)

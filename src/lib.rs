@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod auth_otp;
 pub mod backend;
+pub mod chunks;
 pub mod cluster;
 pub mod config;
 pub mod content_type;
@@ -241,11 +242,13 @@ pub struct AppState {
     pub sessions: Arc<auth_otp::SessionStore>,
     /// Content-addressed hardlink deduplication store (`.ostore/cas/`).
     pub dedup: Arc<dedup::DedupStore>,
+    /// Chunked content-addressed store & manifests (`.ostore/cas/chunks/`, `.ostore/manifests/`).
+    pub chunks: Arc<chunks::ChunkStore>,
     /// Persistent agent feedback store (`.ostore/feedback.json`).
     pub feedback: Arc<routes::feedback::FeedbackStore>,
     /// S2 `cachey`-inspired 4 MiB paged read-through cache for L3 (Google Drive) objects.
     pub l3_cache: Arc<l3_cache::L3PageCache>,
-    /// Least-privilege scoped prefix tokens (`OSTORE_SCOPED_TOKENS`).
+    /// Least-privilege scoped prefix tokens (`OSTORE_SCOPED_TOKENS` + `.ostore/tokens.json`).
     pub scoped_tokens: Arc<auth::ScopedTokenStore>,
 }
 
@@ -275,9 +278,10 @@ impl AppState {
         let totp = Arc::new(auth_otp::TotpAuth::load_or_generate(&root)?);
         let sessions = Arc::new(auth_otp::SessionStore::load_or_create(&root));
         let dedup = Arc::new(dedup::DedupStore::new(root.clone()));
+        let chunks = Arc::new(chunks::ChunkStore::new(root.clone()));
         let feedback = Arc::new(routes::feedback::FeedbackStore::load(&root));
         let l3_cache = Arc::new(l3_cache::L3PageCache::new(&root));
-        let scoped_tokens = Arc::new(auth::ScopedTokenStore::from_env());
+        let scoped_tokens = Arc::new(auth::ScopedTokenStore::load(&root));
         Ok(Self {
             webhooks: Arc::new(WebhookStore::load(&root, metrics.clone())),
             root,
@@ -295,6 +299,7 @@ impl AppState {
             totp,
             sessions,
             dedup,
+            chunks,
             feedback,
             l3_cache,
             scoped_tokens,

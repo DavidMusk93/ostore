@@ -219,19 +219,369 @@ where
     Ok((size, md5, sha256, existed))
 }
 
+/// Helper: parse truthy header value (`1`, `true`, `yes`).
+fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Helper: parse optional `X-Link-Sha256` header into lowercase 64-char hex.
+fn parse_link_sha256(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(val) = headers.get("x-link-sha256") else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| ApiError::bad_request("INVALID_SHA256", "non-ASCII X-Link-Sha256"))?
+        .trim()
+        .to_ascii_lowercase();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("INVALID_SHA256", "X-Link-Sha256 must be 64 hex characters"));
+    }
+    Ok(Some(s))
+}
+
+/// Stage raw bytes into a unique sibling temp file, computing MD5 + SHA-256 and calling `sync_all`.
+/// Used by atomic batch commit (`POST /api/batch?atomic=1`) so all files are durable before any rename.
+pub(crate) async fn stage_temp_bytes(
+    abs: &std::path::Path,
+    data: &[u8],
+) -> Result<(PathBuf, u64, String, String), ApiError> {
+    if let Some(parent) = abs.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(ApiError::internal)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}{}{}-{seq}", abs.display(), crate::TMP_MARKER, std::process::id()));
+    let mut f = tokio::fs::File::create(&tmp).await.map_err(ApiError::internal)?;
+    if let Err(e) = f.write_all(data).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::internal(e));
+    }
+    if let Err(e) = f.sync_all().await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::internal(e));
+    }
+    let md5_hex = hex::encode(Md5::digest(data));
+    let sha_hex = hex::encode(Sha256::digest(data));
+    Ok((tmp, data.len() as u64, md5_hex, sha_hex))
+}
+
+/// Link an existing CAS blob (`sha256`) into `abs` with full `PUT` side effects.
+/// Returns `Err(404 CAS_MISS)` if `sha256` is not in `.ostore/cas/`.
+pub(crate) async fn link_object_from_cas(
+    st: &AppState,
+    abs: &std::path::Path,
+    rel: &str,
+    sha256: &str,
+) -> Result<WriteOutcome, ApiError> {
+    if tokio::fs::metadata(abs).await.map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(ApiError::conflict("IS_A_DIR", format!("{rel} is a directory")));
+    }
+    let existed = tokio::fs::metadata(abs).await.is_ok();
+    let Some(size) = st.dedup.link_from_cas(sha256, abs).await.map_err(ApiError::internal)? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "CAS_MISS",
+            format!("CAS blob {sha256} not found"),
+        ));
+    };
+    let md5 = md5_file(abs).await?;
+    if let Ok(m) = tokio::fs::metadata(abs).await {
+        let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        st.checksum_cache.insert_both(abs, size, mtime, md5.clone(), sha256.to_string()).await;
+    } else {
+        st.checksum_cache.invalidate(abs).await;
+    }
+    st.invalidate_caches(abs).await;
+    st.metrics.objects_written.fetch_add(1, Ordering::Relaxed);
+    let kind = if existed { events::UPDATED } else { events::CREATED };
+    st.publish(kind, rel, false, Some(size), None);
+    if let Some(cluster) = &st.cluster {
+        cluster.clone().replicate_put_bg(rel.to_string(), abs.to_path_buf());
+    }
+    tracing::info!(kind, path = %rel, size, sha256, "object linked from CAS");
+    Ok((size, md5, sha256.to_string(), existed))
+}
+
+#[derive(Deserialize)]
+struct ChunkManifestReq {
+    #[serde(default = "default_chunk_size")]
+    chunk_size: u64,
+    chunks: Vec<ChunkManifestEntry>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn default_chunk_size() -> u64 {
+    crate::chunks::DEFAULT_CHUNK_SIZE
+}
+
+#[derive(Deserialize)]
+struct ChunkManifestEntry {
+    sha256: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+/// Assemble an object from pre-uploaded CAS chunks (`PUT /api/files/{*path}` with `X-Chunk-Manifest: 1`).
+async fn put_chunk_manifest(
+    st: &AppState,
+    abs: &std::path::Path,
+    rel: &str,
+    body: Body,
+) -> Result<Response, ApiError> {
+    if tokio::fs::metadata(abs).await.map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(ApiError::conflict("IS_A_DIR", format!("{rel} is a directory")));
+    }
+    let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
+        .await
+        .map_err(|e| ApiError::bad_request("BODY_ERROR", format!("failed to read chunk manifest: {e}")))?;
+    let req: ChunkManifestReq = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::bad_request("BAD_JSON", format!("invalid chunk manifest: {e}")))?;
+
+    let expected_full_sha = match req.sha256.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(
+            crate::chunks::normalize_sha256(s)
+                .ok_or_else(|| ApiError::bad_request("INVALID_SHA256", "manifest sha256 must be 64 hex chars"))?,
+        ),
+        _ => None,
+    };
+
+    let mut norm_chunks = Vec::with_capacity(req.chunks.len());
+    let mut digests = Vec::with_capacity(req.chunks.len());
+    for (i, c) in req.chunks.iter().enumerate() {
+        let Some(norm) = crate::chunks::normalize_sha256(&c.sha256) else {
+            return Err(ApiError::bad_request("INVALID_SHA256", format!("chunks[{i}] invalid sha256")));
+        };
+        digests.push(norm.clone());
+        norm_chunks.push((norm, c.size));
+    }
+
+    let (_, missing) = st.chunks.check_exists(&digests).await?;
+    if !missing.is_empty() {
+        return Ok((
+            StatusCode::CONFLICT,
+            [("X-Ostore-Help", "/api/help")],
+            Json(json!({
+                "code": "MISSING_CHUNKS",
+                "error": format!("{} chunk(s) missing from CAS", missing.len()),
+                "missing": missing
+            })),
+        )
+            .into_response());
+    }
+
+    if let Some(parent) = abs.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(ApiError::internal)?;
+    }
+    let existed = tokio::fs::metadata(abs).await.is_ok();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}{}{}-{seq}", abs.display(), crate::TMP_MARKER, std::process::id()));
+
+    let assemble_res: Result<(u64, String, String, Vec<crate::chunks::ChunkRef>), ApiError> = async {
+        let file = tokio::fs::File::create(&tmp).await.map_err(ApiError::internal)?;
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        let mut md5_hasher = Md5::new();
+        let mut sha_hasher = Sha256::new();
+        let mut total_size = 0u64;
+        let mut refs = Vec::with_capacity(norm_chunks.len());
+        let mut buf = vec![0u8; 256 * 1024];
+
+        for (csha, expected_sz) in &norm_chunks {
+            let Some(cpath) = st.chunks.chunk_path(csha) else {
+                return Err(ApiError::bad_request("INVALID_SHA256", "invalid chunk digest"));
+            };
+            let mut cf = tokio::fs::File::open(&cpath).await.map_err(|_| {
+                ApiError::conflict("MISSING_CHUNKS", format!("chunk {csha} disappeared during assembly"))
+            })?;
+            let mut csize = 0u64;
+            loop {
+                let n = cf.read(&mut buf).await.map_err(ApiError::internal)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).await.map_err(ApiError::internal)?;
+                md5_hasher.update(&buf[..n]);
+                sha_hasher.update(&buf[..n]);
+                csize += n as u64;
+            }
+            if let Some(want) = expected_sz {
+                if *want != csize {
+                    return Err(ApiError::bad_request(
+                        "CHUNK_SIZE_MISMATCH",
+                        format!("chunk {csha} size mismatch: expected {want}, got {csize}"),
+                    ));
+                }
+            }
+            total_size += csize;
+            refs.push(crate::chunks::ChunkRef {
+                sha256: csha.clone(),
+                size: csize,
+            });
+        }
+
+        let md5_hex = hex::encode(md5_hasher.finalize());
+        let sha_hex = hex::encode(sha_hasher.finalize());
+        if let Some(want) = expected_full_sha.as_deref() {
+            if sha_hex != want {
+                return Err(ApiError::bad_request(
+                    "CHECKSUM_MISMATCH",
+                    format!("assembled sha256 mismatch: expected {want}, got {sha_hex}"),
+                ));
+            }
+        }
+        writer.flush().await.map_err(ApiError::internal)?;
+        writer.get_ref().sync_all().await.map_err(ApiError::internal)?;
+        Ok((total_size, md5_hex, sha_hex, refs))
+    }
+    .await;
+
+    let (size, md5, sha256, chunk_refs) = match assemble_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = st.dedup.commit_temp(&tmp, abs, size, &sha256).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::internal(e));
+    }
+
+    let manifest = crate::chunks::ChunkManifest {
+        chunk_size: req.chunk_size,
+        total_size: size,
+        sha256: sha256.clone(),
+        chunks: chunk_refs,
+    };
+    let chunk_count = manifest.chunks.len();
+    st.chunks.save_manifest(&manifest).await?;
+
+    let etag = if let Ok(m) = tokio::fs::metadata(abs).await {
+        let (et, mtime) = etag_of(&m);
+        st.checksum_cache.insert_both(abs, size, mtime, md5.clone(), sha256.clone()).await;
+        Some(et)
+    } else {
+        st.checksum_cache.invalidate(abs).await;
+        None
+    };
+    st.invalidate_caches(abs).await;
+    st.metrics.objects_written.fetch_add(1, Ordering::Relaxed);
+    let kind = if existed { events::UPDATED } else { events::CREATED };
+    st.publish(kind, rel, false, Some(size), None);
+    if let Some(cluster) = &st.cluster {
+        cluster.clone().replicate_put_bg(rel.to_string(), abs.to_path_buf());
+    }
+
+    let mut resp = Json(json!({
+        "path": rel,
+        "size": size,
+        "md5": md5,
+        "sha256": sha256,
+        "chunks": chunk_count,
+        "existed": existed
+    }))
+    .into_response();
+    if let Some(et) = etag {
+        resp.headers_mut().insert(header::ETAG, hv(et));
+    }
+    Ok(resp)
+}
+
 /// PUT /api/files/{*path} — raw-body streaming upload to an exact path.
-/// Enforces `Content-Length` (if present) and optional `X-Content-Sha256`
-/// before committing, so interrupted connections never commit 0-byte/truncated files.
+/// Supports:
+/// - `X-Skip-If-Same: 1` + `X-Content-Sha256: <hex>` (checked BEFORE polling body; works with `Expect: 100-continue`)
+/// - `X-Link-Sha256: <hex>` (empty body; hardlinks from CAS, 404 CAS_MISS if absent)
+/// - `X-Chunk-Manifest: 1` (JSON manifest assembling object from CAS chunks; 409 MISSING_CHUNKS if any missing)
+/// - Normal streaming PUT enforcing `Content-Length` and optional `X-Content-Sha256`.
 pub async fn put_file(
     State(st): State<AppState>,
     Path(path): Path<String>,
     headers: HeaderMap,
     body: Body,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
     let expected_len = parse_content_length(&headers)?;
     let expected_sha256 = parse_expected_sha256(&headers)?;
-    let (size, md5, sha256, _) = write_object_checked(
+
+    // P3: X-Skip-If-Same: 1 checked BEFORE polling `body` so hyper does NOT send `100 Continue`.
+    if header_truthy(&headers, "x-skip-if-same") {
+        let Some(want_sha) = expected_sha256.as_deref() else {
+            return Err(ApiError::bad_request(
+                "MISSING_SHA256",
+                "X-Skip-If-Same requires X-Content-Sha256 header",
+            ));
+        };
+        if let Ok(meta) = tokio::fs::metadata(&abs).await {
+            if meta.is_file() {
+                let (md5, cur_sha) = st.checksum_cache.get_or_compute_both(&abs, &meta).await?;
+                if cur_sha == want_sha {
+                    let (etag, _) = etag_of(&meta);
+                    let mut resp = Json(json!({
+                        "path": rel,
+                        "size": meta.len(),
+                        "md5": md5,
+                        "sha256": cur_sha,
+                        "existed": true,
+                        "skipped": true
+                    }))
+                    .into_response();
+                    resp.headers_mut().insert(header::ETAG, hv(etag));
+                    resp.headers_mut().insert("X-Ostore-Skipped", HeaderValue::from_static("1"));
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+
+    // P3: X-Link-Sha256: <hex> — hardlink from CAS with empty body.
+    if let Some(link_sha) = parse_link_sha256(&headers)? {
+        if expected_len.is_some_and(|n| n > 0) {
+            return Err(ApiError::bad_request(
+                "BODY_NOT_ALLOWED",
+                "X-Link-Sha256 requires an empty request body",
+            ));
+        }
+        let peek = axum::body::to_bytes(body, 1)
+            .await
+            .map_err(|_| ApiError::bad_request("BODY_NOT_ALLOWED", "X-Link-Sha256 requires an empty request body"))?;
+        if !peek.is_empty() {
+            return Err(ApiError::bad_request(
+                "BODY_NOT_ALLOWED",
+                "X-Link-Sha256 requires an empty request body",
+            ));
+        }
+        let (size, md5, sha256, existed) = link_object_from_cas(&st, &abs, &rel, &link_sha).await?;
+        let mut resp = Json(json!({
+            "path": rel,
+            "size": size,
+            "md5": md5,
+            "sha256": sha256,
+            "existed": existed,
+            "deduped": true,
+            "linked": true
+        }))
+        .into_response();
+        if let Ok(m) = tokio::fs::metadata(&abs).await {
+            let (etag, _) = etag_of(&m);
+            resp.headers_mut().insert(header::ETAG, hv(etag));
+        }
+        return Ok(resp);
+    }
+
+    // P4: X-Chunk-Manifest: 1 — assemble object from CAS chunks.
+    if header_truthy(&headers, "x-chunk-manifest") {
+        return put_chunk_manifest(&st, &abs, &rel, body).await;
+    }
+
+    let (size, md5, sha256, existed) = write_object_checked(
         &st,
         &abs,
         &rel,
@@ -240,7 +590,19 @@ pub async fn put_file(
         expected_sha256.as_deref(),
     )
     .await?;
-    Ok(Json(json!({ "path": rel, "size": size, "md5": md5, "sha256": sha256 })))
+    let mut resp = Json(json!({
+        "path": rel,
+        "size": size,
+        "md5": md5,
+        "sha256": sha256,
+        "existed": existed
+    }))
+    .into_response();
+    if let Ok(m) = tokio::fs::metadata(&abs).await {
+        let (etag, _) = etag_of(&m);
+        resp.headers_mut().insert(header::ETAG, hv(etag));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize, Default)]
@@ -294,7 +656,7 @@ pub async fn upload_multipart(
             cluster.clone().replicate_put_bg(rel.clone(), abs.clone());
         }
         tracing::info!(kind, path = %rel, size, "multipart object written");
-        uploaded.push(json!({ "path": rel, "size": size, "md5": md5, "sha256": sha256 }));
+        uploaded.push(json!({ "path": rel, "size": size, "md5": md5, "sha256": sha256, "existed": existed }));
     }
     Ok(Json(json!({ "uploaded": uploaded })))
 }
@@ -303,9 +665,12 @@ pub async fn upload_multipart(
 pub struct FileGetQuery {
     download: Option<String>,
     attachment: Option<String>,
+    manifest: Option<String>,
+    compute: Option<String>,
+    chunk_size: Option<u64>,
 }
 
-/// GET|HEAD /api/files/{*path} — download or metadata probe, with Range + If-Range support.
+/// GET|HEAD /api/files/{*path} — download or metadata probe, with Range + If-Range + ?manifest=1 support.
 pub async fn get_file(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -325,6 +690,36 @@ pub async fn get_file(
     };
     if meta.is_dir() {
         return Err(ApiError::bad_request("IS_A_DIR", format!("{rel} is a directory")));
+    }
+
+    // P4: GET /api/files/{*path}?manifest=1 — return stored (or computed if compute=1) chunk manifest.
+    if truthy(&q.manifest) {
+        let (_, sha256) = st.checksum_cache.get_or_compute_both(&abs, &meta).await?;
+        let manifest = match st.chunks.get_manifest(&sha256).await {
+            Some(m) => m,
+            None if truthy(&q.compute) => {
+                crate::chunks::ChunkStore::compute_manifest_for_file(
+                    &abs,
+                    q.chunk_size.unwrap_or(crate::chunks::DEFAULT_CHUNK_SIZE),
+                )
+                .await?
+            }
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "NO_MANIFEST",
+                    format!("no chunk manifest stored for {rel} (pass compute=1 to compute on the fly)"),
+                ));
+            }
+        };
+        return Ok(Json(json!({
+            "path": rel,
+            "size": manifest.total_size,
+            "sha256": manifest.sha256,
+            "chunk_size": manifest.chunk_size,
+            "chunks": manifest.chunks
+        }))
+        .into_response());
     }
     let size = meta.len();
     let (etag, mtime_nanos) = etag_of(&meta);
@@ -646,10 +1041,316 @@ async fn serve_from_l3_gdrive(
 #[derive(Deserialize, Default)]
 pub struct DeleteQuery {
     recursive: Option<String>,
+    prune_empty: Option<String>,
+    idempotent: Option<String>,
 }
 
-/// DELETE /api/files/{*path}?recursive=<bool> — delete a file, or a dir only
-/// if empty unless recursive=1.
+/// Walk a directory subtree, collect descendant files + sizes, remove them (skipping `.ostore`),
+/// invalidate caches, opportunistically GC CAS hashes, and emit `dir.deleted`.
+/// Returns `(files_removed, dirs_removed, bytes_freed)`.
+pub(crate) async fn delete_dir_subtree(
+    st: &AppState,
+    abs: &std::path::Path,
+    rel: &str,
+    dry_run: bool,
+) -> Result<(u64, u64, u64), ApiError> {
+    let walk_abs = abs.to_path_buf();
+    let (files, dirs, bytes) = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>, u64)> {
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        let mut bytes = 0u64;
+        let mut stack = vec![walk_abs];
+        while let Some(d) = stack.pop() {
+            dirs.push(d.clone());
+            let rd = match std::fs::read_dir(&d) {
+                Ok(r) => r,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for de in rd {
+                let de = de?;
+                let name = de.file_name().to_string_lossy().into_owned();
+                if name == paths::META_DIR {
+                    continue;
+                }
+                let p = de.path();
+                let m = de.metadata()?;
+                if m.is_dir() {
+                    stack.push(p);
+                } else {
+                    bytes = bytes.saturating_add(m.len());
+                    files.push(p);
+                }
+            }
+        }
+        Ok((files, dirs, bytes))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| io_err(e, rel))?;
+
+    let files_count = files.len() as u64;
+    let dirs_count = dirs.len() as u64;
+    if dry_run {
+        return Ok((files_count, dirs_count, bytes));
+    }
+
+    // Collect cached sha256s before unlinking so CAS can opportunistically GC.
+    let mut shas = Vec::new();
+    for f in &files {
+        if let Some(sha) = st.checksum_cache.get_cached_sha256(f).await {
+            shas.push(sha);
+        }
+        st.checksum_cache.invalidate(f).await;
+    }
+
+    // Remove files, then directories deepest-first.
+    let del_files = files;
+    let mut del_dirs = dirs;
+    del_dirs.reverse();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        for f in del_files {
+            match std::fs::remove_file(&f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for d in del_dirs {
+            match std::fs::remove_dir(&d) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| io_err(e, rel))?;
+
+    for sha in shas {
+        st.dedup.maybe_gc_hash(&sha).await;
+    }
+    st.invalidate_caches(abs).await;
+    st.publish(events::DIR_DELETED, rel, true, Some(bytes), None);
+    if let Some(cluster) = &st.cluster {
+        cluster.clone().replicate_delete_bg(rel.to_string(), true);
+    }
+    tracing::info!(path = %rel, files_removed = files_count, dirs_removed = dirs_count, bytes_freed = bytes, "directory subtree deleted");
+    Ok((files_count, dirs_count, bytes))
+}
+
+/// Walk upward from `start_dir` (exclusive of `st.root`), removing empty ancestor directories
+/// and emitting `dir.deleted` for each. Returns list of removed relative paths.
+pub(crate) async fn prune_empty_ancestors(st: &AppState, start_dir: &std::path::Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    let mut cur = start_dir.to_path_buf();
+    while cur != st.root && cur.starts_with(&st.root) {
+        let is_empty = match tokio::fs::read_dir(&cur).await {
+            Ok(mut rd) => match rd.next_entry().await {
+                Ok(None) => true,
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !is_empty {
+            break;
+        }
+        if tokio::fs::remove_dir(&cur).await.is_ok() {
+            if let Ok(rel) = cur.strip_prefix(&st.root) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if !rel_s.is_empty() {
+                    st.invalidate_caches(&cur).await;
+                    st.publish(events::DIR_DELETED, &rel_s, true, None, None);
+                    removed.push(rel_s);
+                }
+            }
+            match cur.parent() {
+                Some(p) => cur = p.to_path_buf(),
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+    removed
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteDirQuery {
+    #[serde(default)]
+    path: String,
+    recursive: Option<String>,
+    dry_run: Option<String>,
+    idempotent: Option<String>,
+}
+
+/// DELETE /api/dir?path=<rel>&recursive=1&dry_run=0&idempotent=0 — delete a directory (recursively if requested).
+pub async fn delete_dir(
+    State(st): State<AppState>,
+    Query(q): Query<DeleteDirQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (abs, rel) = paths::resolve_nonroot(&st.root, &q.path)?;
+    let meta = match tokio::fs::metadata(&abs).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if truthy(&q.idempotent) {
+                return Ok(Json(json!({
+                    "deleted": rel,
+                    "existed": false,
+                    "files_removed": 0,
+                    "dirs_removed": 0,
+                    "bytes_freed": 0,
+                    "dry_run": truthy(&q.dry_run)
+                })));
+            }
+            return Err(ApiError::not_found(&rel));
+        }
+        Err(e) => return Err(ApiError::internal(e)),
+    };
+    if !meta.is_dir() {
+        return Err(ApiError::bad_request("NOT_A_DIR", format!("{rel} is not a directory")));
+    }
+    let dry_run = truthy(&q.dry_run);
+    if truthy(&q.recursive) {
+        let (files_removed, dirs_removed, bytes_freed) = delete_dir_subtree(&st, &abs, &rel, dry_run).await?;
+        return Ok(Json(json!({
+            "deleted": rel,
+            "existed": true,
+            "files_removed": files_removed,
+            "dirs_removed": dirs_removed,
+            "bytes_freed": bytes_freed,
+            "dry_run": dry_run
+        })));
+    }
+    // Non-recursive: must be empty.
+    let mut rd = tokio::fs::read_dir(&abs).await.map_err(ApiError::internal)?;
+    if rd.next_entry().await.map_err(ApiError::internal)?.is_some() {
+        return Err(ApiError::conflict("DIR_NOT_EMPTY", format!("{rel} is not empty; pass recursive=1")));
+    }
+    if !dry_run {
+        tokio::fs::remove_dir(&abs).await.map_err(|e| match e.kind() {
+            ErrorKind::NotFound => ApiError::not_found(&rel),
+            ErrorKind::DirectoryNotEmpty => {
+                ApiError::conflict("DIR_NOT_EMPTY", format!("{rel} is not empty; pass recursive=1"))
+            }
+            _ => ApiError::internal(e),
+        })?;
+        st.invalidate_caches(&abs).await;
+        st.publish(events::DIR_DELETED, &rel, true, None, None);
+        if let Some(cluster) = &st.cluster {
+            cluster.clone().replicate_delete_bg(rel.clone(), false);
+        }
+    }
+    Ok(Json(json!({
+        "deleted": rel,
+        "existed": true,
+        "files_removed": 0,
+        "dirs_removed": 1,
+        "bytes_freed": 0,
+        "dry_run": dry_run
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct PruneQuery {
+    #[serde(default)]
+    path: String,
+    dry_run: Option<String>,
+    include_self: Option<String>,
+}
+
+/// POST /api/prune?path=<rel>&dry_run=0&include_self=0 — sweep empty directory tombstones bottom-up.
+pub async fn prune_dirs(
+    State(st): State<AppState>,
+    Query(q): Query<PruneQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (abs, rel) = paths::resolve(&st.root, &q.path)?;
+    let meta = tokio::fs::metadata(&abs).await.map_err(|e| io_err(e, if rel.is_empty() { "/" } else { &rel }))?;
+    if !meta.is_dir() {
+        return Err(ApiError::bad_request("NOT_A_DIR", format!("{rel} is not a directory")));
+    }
+    let dry_run = truthy(&q.dry_run);
+    let include_self = truthy(&q.include_self) && !rel.is_empty();
+    let root_clone = st.root.clone();
+    let start_abs = abs.clone();
+
+    let removed_rels = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+        fn sweep(
+            dir: &std::path::Path,
+            root: &std::path::Path,
+            allow_remove_self: bool,
+            dry_run: bool,
+            out: &mut Vec<String>,
+        ) -> std::io::Result<bool> {
+            let mut has_live = false;
+            let rd = match std::fs::read_dir(dir) {
+                Ok(r) => r,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            for de in rd {
+                let de = de?;
+                let name = de.file_name().to_string_lossy().into_owned();
+                if name == paths::META_DIR || name.contains(crate::TMP_MARKER) {
+                    has_live = true;
+                    continue;
+                }
+                let p = de.path();
+                let m = de.metadata()?;
+                if m.is_dir() {
+                    let child_empty = sweep(&p, root, true, dry_run, out)?;
+                    if !child_empty {
+                        has_live = true;
+                    }
+                } else {
+                    has_live = true;
+                }
+            }
+            if !has_live && allow_remove_self && dir != root {
+                if !dry_run {
+                    match std::fs::remove_dir(dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Ok(r) = dir.strip_prefix(root) {
+                    let s = r.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                }
+                return Ok(true);
+            }
+            Ok(!has_live)
+        }
+        let mut out = Vec::new();
+        sweep(&start_abs, &root_clone, include_self, dry_run, &mut out)?;
+        Ok(out)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+
+    if !dry_run && !removed_rels.is_empty() {
+        st.invalidate_caches(&abs).await;
+        for r in &removed_rels {
+            st.publish(events::DIR_DELETED, r, true, None, None);
+        }
+    }
+    Ok(Json(json!({
+        "path": rel,
+        "removed": removed_rels,
+        "dirs_removed": removed_rels.len(),
+        "dry_run": dry_run
+    })))
+}
+
+/// DELETE /api/files/{*path}?recursive=<bool>&prune_empty=<bool>&idempotent=<bool> —
+/// delete a file, or a dir only if empty unless recursive=1.
 pub async fn delete_file(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -671,14 +1372,22 @@ pub async fn delete_file(
                             st.publish(events::DELETED, &rel, gmeta.is_dir, None, None);
                             cluster.invalidate_topology_cache().await;
                             tracing::info!(path = %rel, "L3-only object deleted from Google Drive");
-                            return Ok(Json(json!({ "deleted": rel, "tier": "l3-gdrive" })));
+                            return Ok(Json(json!({ "deleted": rel, "existed": true, "tier": "l3-gdrive" })));
                         }
-                        Ok(None) => return Err(ApiError::not_found(&rel)),
+                        Ok(None) => {
+                            if truthy(&q.idempotent) {
+                                return Ok(Json(json!({ "deleted": rel, "existed": false })));
+                            }
+                            return Err(ApiError::not_found(&rel));
+                        }
                         Err(ge) => {
                             return Err(ApiError::internal(format!("l3 gdrive stat error: {ge}")));
                         }
                     }
                 }
+            }
+            if truthy(&q.idempotent) {
+                return Ok(Json(json!({ "deleted": rel, "existed": false })));
             }
             return Err(ApiError::not_found(&rel));
         }
@@ -686,7 +1395,8 @@ pub async fn delete_file(
     };
     if meta.is_dir() {
         if truthy(&q.recursive) {
-            tokio::fs::remove_dir_all(&abs).await.map_err(|e| io_err(e, &rel))?;
+            delete_dir_subtree(&st, &abs, &rel, false).await?;
+            return Ok(Json(json!({ "deleted": rel, "existed": true })));
         } else if let Err(e) = tokio::fs::remove_dir(&abs).await {
             return Err(match e.kind() {
                 ErrorKind::NotFound => ApiError::not_found(&rel),
@@ -697,6 +1407,10 @@ pub async fn delete_file(
             });
         }
         st.invalidate_caches(&abs).await;
+        st.publish(events::DIR_DELETED, &rel, true, None, None);
+        if let Some(cluster) = &st.cluster {
+            cluster.clone().replicate_delete_bg(rel.clone(), false);
+        }
     } else {
         let cached_sha = st.checksum_cache.get_cached_sha256(&abs).await;
         st.checksum_cache.invalidate(&abs).await;
@@ -705,13 +1419,18 @@ pub async fn delete_file(
         if let Some(sha) = cached_sha {
             st.dedup.maybe_gc_hash(&sha).await;
         }
-    }
-    st.publish(events::DELETED, &rel, meta.is_dir(), None, None);
-    if let Some(cluster) = &st.cluster {
-        cluster.clone().replicate_delete_bg(rel.clone(), truthy(&q.recursive));
+        st.publish(events::DELETED, &rel, false, None, None);
+        if let Some(cluster) = &st.cluster {
+            cluster.clone().replicate_delete_bg(rel.clone(), false);
+        }
+        if truthy(&q.prune_empty) {
+            if let Some(parent) = abs.parent() {
+                prune_empty_ancestors(&st, parent).await;
+            }
+        }
     }
     tracing::info!(path = %rel, "object deleted");
-    Ok(Json(json!({ "deleted": rel })))
+    Ok(Json(json!({ "deleted": rel, "existed": true })))
 }
 
 #[derive(Deserialize)]
@@ -722,9 +1441,13 @@ pub struct MkdirReq {
 /// POST /api/mkdir {"path"} — mkdir -p semantics (idempotent).
 pub async fn mkdir(
     State(st): State<AppState>,
+    principal: Option<axum::Extension<crate::auth::AuthPrincipal>>,
     Json(req): Json<MkdirReq>,
 ) -> Result<Json<Value>, ApiError> {
     let (abs, rel) = paths::resolve(&st.root, &req.path)?;
+    if let Some(axum::Extension(p)) = principal {
+        p.require_write(&rel)?;
+    }
     let existed = tokio::fs::metadata(&abs).await.map(|m| m.is_dir()).unwrap_or(false);
     tokio::fs::create_dir_all(&abs).await.map_err(ApiError::internal)?;
     if !existed && !rel.is_empty() {
@@ -746,10 +1469,15 @@ pub struct MoveReq {
 /// directory is refused.
 pub async fn mv(
     State(st): State<AppState>,
+    principal: Option<axum::Extension<crate::auth::AuthPrincipal>>,
     Json(req): Json<MoveReq>,
 ) -> Result<Json<Value>, ApiError> {
     let (from_abs, from_rel) = paths::resolve_nonroot(&st.root, &req.from)?;
     let (to_abs, to_rel) = paths::resolve_nonroot(&st.root, &req.to)?;
+    if let Some(axum::Extension(p)) = principal {
+        p.require_write(&from_rel)?;
+        p.require_write(&to_rel)?;
+    }
     if from_rel == to_rel {
         return Err(ApiError::bad_path("from and to are the same"));
     }
@@ -780,6 +1508,53 @@ pub async fn mv(
     st.publish(events::MOVED, &to_rel, from_meta.is_dir(), size, Some(from_rel.clone()));
     tracing::info!(from = %from_rel, to = %to_rel, "object moved");
     Ok(Json(json!({ "from": from_rel, "to": to_rel })))
+}
+
+#[derive(Deserialize)]
+pub struct CommitDirReq {
+    pub staging_dir: String,
+    pub target_dir: String,
+}
+
+/// POST /api/commit {"staging_dir","target_dir"} — kernel-atomic directory swap
+/// for committing a staged snapshot directory into its final location.
+pub async fn commit_dir(
+    State(st): State<AppState>,
+    principal: Option<axum::Extension<crate::auth::AuthPrincipal>>,
+    Json(req): Json<CommitDirReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (src_abs, src_rel) = paths::resolve_nonroot(&st.root, &req.staging_dir)?;
+    let (dst_abs, dst_rel) = paths::resolve_nonroot(&st.root, &req.target_dir)?;
+    if let Some(axum::Extension(p)) = principal {
+        p.require_write(&src_rel)?;
+        p.require_write(&dst_rel)?;
+    }
+    if src_rel == dst_rel {
+        return Err(ApiError::bad_path("staging_dir and target_dir are the same"));
+    }
+    if dst_rel.starts_with(&format!("{src_rel}/")) {
+        return Err(ApiError::bad_path("cannot commit a directory into itself"));
+    }
+    let src_meta = tokio::fs::metadata(&src_abs).await.map_err(|e| io_err(e, &src_rel))?;
+    if !src_meta.is_dir() {
+        return Err(ApiError::bad_request("NOT_A_DIR", format!("{src_rel} is not a directory")));
+    }
+    if tokio::fs::metadata(&dst_abs).await.is_ok() {
+        return Err(ApiError::conflict("ALREADY_EXISTS", format!("{dst_rel} already exists")));
+    }
+    if let Some(parent) = dst_abs.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(ApiError::internal)?;
+    }
+    tokio::fs::rename(&src_abs, &dst_abs).await.map_err(ApiError::internal)?;
+    st.invalidate_caches(&src_abs).await;
+    st.invalidate_caches(&dst_abs).await;
+    st.publish(events::MOVED, &dst_rel, true, None, Some(src_rel.clone()));
+    tracing::info!(staging_dir = %src_rel, target_dir = %dst_rel, "directory committed atomically");
+    Ok(Json(json!({
+        "staging_dir": src_rel,
+        "target_dir": dst_rel,
+        "committed": true
+    })))
 }
 
 /// Streaming MD5 of a file on disk (used by list/stat checksums, aligned with Google Drive md5Checksum).

@@ -1696,11 +1696,11 @@ async fn dedup_identical_overwrite_leaves_no_link_files_and_recursive_list_aggre
         .collect();
     assert_eq!(names, vec!["a.json".to_string()], "unexpected leftover files: {names:?}");
 
-    // Verify recursive=1 aggregates nested directory sizes accurately in a single pass.
+    // Verify recursive=1&dir_sizes=1 aggregates nested directory sizes accurately in a single pass.
     let list_j = body_json(
         f.app
             .clone()
-            .oneshot(req("GET", "/api/list?path=sync&recursive=1"))
+            .oneshot(req("GET", "/api/list?path=sync&recursive=1&dir_sizes=1"))
             .await
             .unwrap(),
     )
@@ -1903,4 +1903,469 @@ async fn trash_endpoint_reports_disabled_without_gdrive() {
 
     let r = f.app.clone().oneshot(req("POST", "/api/trash/some-id/restore")).await.unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn p1_recursive_dir_delete_prune_empty_flag_and_events() {
+    let f = fixture();
+    put_file(&f.app, "a/b/c.txt", b"hello").await;
+    // Delete file without prune_empty -> leaves empty dir tombstone with empty:true.
+    let del = f.app.clone().oneshot(req("DELETE", "/api/files/a/b/c.txt")).await.unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    let list = body_json(f.app.clone().oneshot(req("GET", "/api/list?path=a")).await.unwrap()).await;
+    let b_entry = &list["entries"][0];
+    assert_eq!(b_entry["type"], "dir");
+    assert_eq!(b_entry["item_count"], 0);
+    assert_eq!(b_entry["empty"], true);
+
+    // Dry-run prune previews without deleting.
+    let dry = body_json(f.app.clone().oneshot(req("POST", "/api/prune?path=a&dry_run=1")).await.unwrap()).await;
+    assert_eq!(dry["dirs_removed"], 1);
+    assert!(f._root.path().join("a/b").is_dir());
+
+    // Real prune sweeps a/b and emits dir.deleted.
+    let pruned = body_json(f.app.clone().oneshot(req("POST", "/api/prune?path=a")).await.unwrap()).await;
+    assert_eq!(pruned["dirs_removed"], 1);
+    assert!(!f._root.path().join("a/b").exists());
+    assert!(f.state.events.snapshot().iter().any(|e| e.kind == "dir.deleted" && e.path == "a/b"));
+
+    // DELETE /api/dir?path=&recursive=1 deletes subtree + rejects root / non-empty without recursive.
+    put_file(&f.app, "tree/sub/1.bin", b"1234").await;
+    put_file(&f.app, "tree/2.bin", b"56789").await;
+    let bad_root = f.app.clone().oneshot(req("DELETE", "/api/dir?path=&recursive=1")).await.unwrap();
+    assert_eq!(bad_root.status(), StatusCode::BAD_REQUEST);
+    let conflict = f.app.clone().oneshot(req("DELETE", "/api/dir?path=tree")).await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let ok = body_json(f.app.clone().oneshot(req("DELETE", "/api/dir?path=tree&recursive=1")).await.unwrap()).await;
+    assert_eq!(ok["files_removed"], 2);
+    assert_eq!(ok["dirs_removed"], 2);
+    assert_eq!(ok["bytes_freed"], 9);
+    assert!(!f._root.path().join("tree").exists());
+
+    // DELETE /api/files/...?prune_empty=1 removes newly-emptied ancestors.
+    put_file(&f.app, "p/q/r.txt", b"x").await;
+    let d2 = f.app.clone().oneshot(req("DELETE", "/api/files/p/q/r.txt?prune_empty=1")).await.unwrap();
+    assert_eq!(d2.status(), StatusCode::OK);
+    assert!(!f._root.path().join("p").exists());
+}
+
+#[tokio::test]
+async fn p2_list_total_bytes_no_double_count_ndjson_fields_since() {
+    let f = fixture();
+    put_file(&f.app, "t/sub/a.bin", &[1u8; 1000]).await;
+    put_file(&f.app, "t/b.bin", &[2u8; 500]).await;
+
+    // Default recursive=1: total_bytes == 1500, dir sizes are 0 unless dir_sizes=1.
+    let j0 = body_json(f.app.clone().oneshot(req("GET", "/api/list?path=t&recursive=1")).await.unwrap()).await;
+    assert_eq!(j0["total_bytes"], 1500);
+    let sub0 = j0["entries"].as_array().unwrap().iter().find(|e| e["path"] == "t/sub").unwrap();
+    assert_eq!(sub0["size"], 0);
+
+    // With dir_sizes=1: dir sizes populated, total_bytes STILL 1500 (never 2500!).
+    let j1 = body_json(f.app.clone().oneshot(req("GET", "/api/list?path=t&recursive=1&dir_sizes=1")).await.unwrap()).await;
+    assert_eq!(j1["total_bytes"], 1500);
+    let sub1 = j1["entries"].as_array().unwrap().iter().find(|e| e["path"] == "t/sub").unwrap();
+    assert_eq!(sub1["size"], 1000);
+
+    // format=ndjson + fields=path,size
+    let nd = f.app.clone().oneshot(req("GET", "/api/list?path=t&recursive=1&type=file&format=ndjson&fields=path,size")).await.unwrap();
+    assert_eq!(nd.status(), StatusCode::OK);
+    assert!(nd.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("ndjson"));
+    assert_eq!(nd.headers().get("X-Ostore-Total-Bytes").unwrap(), "1500");
+    let text = String::from_utf8(body_bytes(nd).await.to_vec()).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].as_object().unwrap().len(), 2);
+
+    // since= cursor filters by mtime
+    let cutoff = chrono::Utc::now() + chrono::Duration::seconds(5);
+    let empty_since = body_json(
+        f.app
+            .clone()
+            .oneshot(req("GET", &format!("/api/list?path=t&recursive=1&type=file&since={}", urlencoding::encode(&cutoff.to_rfc3339()))))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(empty_since["total_count"], 0);
+
+    // Invalid fields/since return 400.
+    assert_eq!(f.app.clone().oneshot(req("GET", "/api/list?fields=bogus")).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(f.app.clone().oneshot(req("GET", "/api/list?since=notadate")).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn p3_digest_first_put_cas_head_link_skip_and_batch_link() {
+    use base64::Engine;
+    let f = fixture();
+    let payload = b"cas-dedup-payload-bytes-for-p3";
+    let put1 = body_json(put_file(&f.app, "orig.bin", payload).await).await;
+    let sha = put1["sha256"].as_str().unwrap().to_string();
+
+    // HEAD /api/cas/{sha} -> 200 with Content-Length and X-Cas-Nlink.
+    let h = f.app.clone().oneshot(req("HEAD", &format!("/api/cas/{sha}"))).await.unwrap();
+    assert_eq!(h.status(), StatusCode::OK);
+    assert_eq!(h.headers().get(header::CONTENT_LENGTH).unwrap(), &payload.len().to_string());
+    assert_eq!(h.headers().get("X-Cas-Nlink").unwrap(), "2");
+
+    // PUT with X-Link-Sha256 and empty body -> hardlinks without transferring bytes.
+    let link_req = Request::builder()
+        .method("PUT")
+        .uri("/api/files/linked.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("X-Link-Sha256", &sha)
+        .body(Body::empty())
+        .unwrap();
+    let link_resp = f.app.clone().oneshot(link_req).await.unwrap();
+    assert_eq!(link_resp.status(), StatusCode::OK);
+    assert!(link_resp.headers().get(header::ETAG).is_some());
+    let link_j = body_json(link_resp).await;
+    assert_eq!(link_j["linked"], true);
+    assert_eq!(body_bytes(f.app.clone().oneshot(req("GET", "/api/files/linked.bin")).await.unwrap()).await.as_ref(), payload);
+
+    // X-Link-Sha256 with missing hash -> 404 CAS_MISS.
+    let miss_req = Request::builder()
+        .method("PUT")
+        .uri("/api/files/miss.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("X-Link-Sha256", "0".repeat(64))
+        .body(Body::empty())
+        .unwrap();
+    let miss_resp = f.app.clone().oneshot(miss_req).await.unwrap();
+    assert_eq!(miss_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(miss_resp).await["code"], "CAS_MISS");
+
+    // X-Skip-If-Same: 1 + X-Content-Sha256 skips without writing or emitting event.
+    let events_before = f.state.events.last_id();
+    let skip_req = Request::builder()
+        .method("PUT")
+        .uri("/api/files/orig.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("X-Content-Sha256", &sha)
+        .header("X-Skip-If-Same", "1")
+        .body(Body::from(payload.to_vec()))
+        .unwrap();
+    let skip_resp = f.app.clone().oneshot(skip_req).await.unwrap();
+    assert_eq!(skip_resp.status(), StatusCode::OK);
+    assert_eq!(skip_resp.headers().get("X-Ostore-Skipped").unwrap(), "1");
+    assert_eq!(body_json(skip_resp).await["skipped"], true);
+    assert_eq!(f.state.events.last_id(), events_before);
+
+    // POST /api/batch with data_b64 + valid link_sha256 + missing link_sha256.
+    let b = req_json(
+        "POST",
+        "/api/batch",
+        json!({
+            "objects": [
+                { "path": "b/inline.txt", "data_b64": base64::engine::general_purpose::STANDARD.encode(b"hi") },
+                { "path": "b/linked.bin", "link_sha256": sha },
+                { "path": "b/missing.bin", "link_sha256": "1".repeat(64) }
+            ]
+        }),
+    );
+    let bj = body_json(f.app.clone().oneshot(b).await.unwrap()).await;
+    assert_eq!(bj["written"].as_array().unwrap().len(), 2);
+    assert_eq!(bj["failed"].as_array().unwrap().len(), 1);
+    assert!(bj["failed"][0]["error"].as_str().unwrap().contains("CAS_MISS"));
+}
+
+#[tokio::test]
+async fn p4_chunked_cas_and_x_chunk_manifest() {
+    use sha2::{Digest, Sha256};
+    let f = fixture();
+    let c1 = b"chunk-one-payload-aaaa";
+    let c2 = b"chunk-two-payload-bbbb";
+    let s1 = hex::encode(Sha256::digest(c1));
+    let s2 = hex::encode(Sha256::digest(c2));
+    let full: Vec<u8> = [c1.as_slice(), c2.as_slice()].concat();
+    let full_sha = hex::encode(Sha256::digest(&full));
+
+    let manifest_body = json!({
+        "chunk_size": 1048576,
+        "chunks": [
+            { "sha256": s1, "size": c1.len() },
+            { "sha256": s2, "size": c2.len() }
+        ],
+        "sha256": full_sha
+    });
+
+    // 1. Assemble before uploading chunks -> 409 MISSING_CHUNKS listing both.
+    let m1 = Request::builder()
+        .method("PUT")
+        .uri("/api/files/big.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("X-Chunk-Manifest", "1")
+        .body(Body::from(manifest_body.to_string()))
+        .unwrap();
+    let r1 = f.app.clone().oneshot(m1).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::CONFLICT);
+    let j1 = body_json(r1).await;
+    assert_eq!(j1["code"], "MISSING_CHUNKS");
+    assert_eq!(j1["missing"].as_array().unwrap().len(), 2);
+
+    // 2. Upload c1, check POST /api/cas/chunks/exists -> c1 present, c2 missing.
+    let up1 = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/cas/chunks/{s1}"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::from(c1.to_vec()))
+        .unwrap();
+    assert_eq!(f.app.clone().oneshot(up1).await.unwrap().status(), StatusCode::OK);
+
+    let ex = body_json(
+        f.app
+            .clone()
+            .oneshot(req_json("POST", "/api/cas/chunks/exists", json!({ "digests": [s1, s2] })))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ex["present"].as_array().unwrap().len(), 1);
+    assert_eq!(ex["missing"].as_array().unwrap().len(), 1);
+
+    // 3. Upload c2, then assemble -> 200, GET returns full bytes, GET ?manifest=1 returns manifest.
+    let up2 = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/cas/chunks/{s2}"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::from(c2.to_vec()))
+        .unwrap();
+    assert_eq!(f.app.clone().oneshot(up2).await.unwrap().status(), StatusCode::OK);
+
+    let m2 = Request::builder()
+        .method("PUT")
+        .uri("/api/files/big.bin")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header("X-Chunk-Manifest", "1")
+        .body(Body::from(manifest_body.to_string()))
+        .unwrap();
+    let r2 = f.app.clone().oneshot(m2).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let j2 = body_json(r2).await;
+    assert_eq!(j2["chunks"], 2);
+    assert_eq!(j2["sha256"], full_sha);
+
+    let got = body_bytes(f.app.clone().oneshot(req("GET", "/api/files/big.bin")).await.unwrap()).await;
+    assert_eq!(got.as_ref(), full.as_slice());
+
+    let got_m = body_json(f.app.clone().oneshot(req("GET", "/api/files/big.bin?manifest=1")).await.unwrap()).await;
+    assert_eq!(got_m["chunks"].as_array().unwrap().len(), 2);
+    assert_eq!(got_m["sha256"], full_sha);
+
+    // 4. Delete object and run GC with chunk_grace_sec=0 -> orphaned manifest & chunks removed.
+    assert_eq!(f.app.clone().oneshot(req("DELETE", "/api/files/big.bin")).await.unwrap().status(), StatusCode::OK);
+    let gc = body_json(f.app.clone().oneshot(req("POST", "/api/dedup/gc?chunk_grace_sec=0")).await.unwrap()).await;
+    assert_eq!(gc["manifests_removed"], 1);
+    assert_eq!(gc["chunks_removed"], 2);
+}
+
+#[tokio::test]
+async fn p5_server_side_retention_apply() {
+    let f = fixture();
+    for day in 1..=5 {
+        put_file(&f.app, &format!("snaps/2026-01-0{day}/data.bin"), b"snap").await;
+    }
+    // Dry run keeps 2, reports 3 to delete without deleting.
+    let dry = body_json(
+        f.app
+            .clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/retention/apply",
+                json!({ "prefix": "snaps", "keep_last": 2, "dry_run": true }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dry["kept"].as_array().unwrap().len(), 2);
+    assert_eq!(dry["deleted"].as_array().unwrap().len(), 3);
+    assert!(f._root.path().join("snaps/2026-01-01").is_dir());
+
+    // Live apply deletes the 3 oldest.
+    let live = body_json(
+        f.app
+            .clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/retention/apply",
+                json!({ "prefix": "snaps", "keep_last": 2, "dry_run": false }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(live["files_removed"], 3);
+    assert_eq!(live["dirs_removed"], 3);
+    assert!(!f._root.path().join("snaps/2026-01-01").exists());
+    assert!(f._root.path().join("snaps/2026-01-04/data.bin").is_file());
+    assert!(f._root.path().join("snaps/2026-01-05/data.bin").is_file());
+}
+
+#[tokio::test]
+async fn p6_runtime_scoped_tokens_and_prefix_hardening() {
+    let f = fixture();
+    put_file(&f.app, "backups/laptop/a.txt", b"secret-ok").await;
+    put_file(&f.app, "private/root.txt", b"no-access").await;
+
+    // Mint RO token scoped to backups/laptop.
+    let created = f
+        .app
+        .clone()
+        .oneshot(req_json(
+            "POST",
+            "/api/tokens",
+            json!({ "label": "laptop-restore", "perm": "ro", "prefixes": ["backups/laptop"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let cj = body_json(created).await;
+    let tok = cj["token"].as_str().unwrap().to_string();
+    let tid = cj["id"].as_str().unwrap().to_string();
+
+    let with_tok = |method: &str, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Allowed reads (including /api/stat?path=... and /ostore/api/...).
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/list?path=backups/laptop")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/stat?path=backups/laptop/a.txt")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/files/backups/laptop/a.txt")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/ostore/api/files/backups/laptop/a.txt")).await.unwrap().status(), StatusCode::OK);
+
+    // Denied: write, other prefix, traversal, admin endpoint.
+    assert_eq!(f.app.clone().oneshot(with_tok("DELETE", "/api/files/backups/laptop/a.txt")).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/files/private/root.txt")).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/list?path=backups/laptop/../../private")).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/tokens")).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    // Revoke token -> immediately 401.
+    assert_eq!(f.app.clone().oneshot(req("DELETE", &format!("/api/tokens/{tid}"))).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(f.app.clone().oneshot(with_tok("GET", "/api/files/backups/laptop/a.txt")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn p7_freshness_watchdog_and_prometheus_gauges() {
+    let f = fixture();
+    put_file(&f.app, "arch/old.bin", b"1").await;
+    put_file(&f.app, "arch/meta.json", b"{}").await;
+
+    let ok = f.app.clone().oneshot(req("GET", "/api/freshness?prefix=arch&max_age_sec=3600&suffix=meta.json")).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let j = body_json(ok).await;
+    assert_eq!(j["newest_path"], "arch/meta.json");
+    assert_eq!(j["file_count"], 1);
+    assert_eq!(j["stale"], false);
+
+    // Backdate meta.json by 2 hours -> stale=true and fail_on_stale=1 returns 503.
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::open(f._root.path().join("arch/meta.json")).unwrap().set_modified(old_time).unwrap();
+    let stale_resp = f.app.clone().oneshot(req("GET", "/api/freshness?prefix=arch&max_age_sec=3600&suffix=meta.json&fail_on_stale=1")).await.unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(stale_resp).await["stale"], true);
+
+    // Prometheus metrics include freshness gauges.
+    let m_text = String::from_utf8(body_bytes(f.app.clone().oneshot(req("GET", "/api/metrics")).await.unwrap()).await.to_vec()).unwrap();
+    assert!(m_text.contains("ostore_prefix_newest_mtime_seconds{prefix=\"arch\"}"));
+    assert!(m_text.contains("ostore_prefix_age_seconds{prefix=\"arch\"}"));
+}
+
+#[tokio::test]
+async fn p8_atomic_batch_and_dir_commit() {
+    use base64::Engine;
+    let f = fixture();
+    // Create an existing directory that will conflict with the 2nd batch item.
+    f.app.clone().oneshot(req_json("POST", "/api/mkdir", json!({ "path": "conflict_dir" }))).await.unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"payload");
+    let bad = f
+        .app
+        .clone()
+        .oneshot(req_json(
+            "POST",
+            "/api/batch?atomic=1",
+            json!({
+                "objects": [
+                    { "path": "should_not_exist.txt", "data_b64": b64 },
+                    { "path": "conflict_dir", "data_b64": b64 }
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::CONFLICT);
+    assert!(!f._root.path().join("should_not_exist.txt").exists());
+
+    // Valid atomic batch writes all objects.
+    let good = body_json(
+        f.app
+            .clone()
+            .oneshot(req_json(
+                "POST",
+                "/api/batch?atomic=1",
+                json!({
+                    "objects": [
+                        { "path": "tx/a.txt", "data_b64": b64 },
+                        { "path": "tx/meta.json", "data_b64": b64 }
+                    ]
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(good["atomic"], true);
+    assert_eq!(good["written"].as_array().unwrap().len(), 2);
+    assert_eq!(good["written"][0]["existed"], false);
+
+    // POST /api/commit swaps staging dir atomically.
+    put_file(&f.app, "staging/r1/f.txt", b"ok").await;
+    let c = f
+        .app
+        .clone()
+        .oneshot(req_json("POST", "/api/commit", json!({ "staging_dir": "staging/r1", "target_dir": "snaps/r1" })))
+        .await
+        .unwrap();
+    assert_eq!(c.status(), StatusCode::OK);
+    assert!(f._root.path().join("snaps/r1/f.txt").is_file());
+    assert!(!f._root.path().join("staging/r1").exists());
+}
+
+#[tokio::test]
+async fn p10_contract_cleanups_existed_etag_idempotent_delete_missing_ok() {
+    let f = fixture();
+    // First PUT -> existed:false + ETag matching HEAD.
+    let r1 = put_file(&f.app, "k.txt", b"v1").await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let etag1 = r1.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    assert_eq!(body_json(r1).await["existed"], false);
+    let h1 = f.app.clone().oneshot(req("HEAD", "/api/files/k.txt")).await.unwrap();
+    assert_eq!(h1.headers().get(header::ETAG).unwrap().to_str().unwrap(), etag1);
+
+    // Second PUT -> existed:true.
+    let r2 = put_file(&f.app, "k.txt", b"v2-longer").await;
+    assert_eq!(body_json(r2).await["existed"], true);
+
+    // DELETE missing -> 404 by default, 200 existed:false with idempotent=1.
+    assert_eq!(f.app.clone().oneshot(req("DELETE", "/api/files/nope.txt")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let idem = body_json(f.app.clone().oneshot(req("DELETE", "/api/files/nope.txt?idempotent=1")).await.unwrap()).await;
+    assert_eq!(idem["existed"], false);
+
+    // GET /api/list missing -> 404 by default, 200 empty with missing_ok=1.
+    assert_eq!(f.app.clone().oneshot(req("GET", "/api/list?path=nope")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let mok = body_json(f.app.clone().oneshot(req("GET", "/api/list?path=nope&missing_ok=1")).await.unwrap()).await;
+    assert_eq!(mok["exists"], false);
+    assert!(mok["entries"].as_array().unwrap().is_empty());
+
+    // /api/help documents all new contracts.
+    let help = body_json(f.app.clone().oneshot(req("GET", "/api/help")).await.unwrap()).await;
+    let help_s = help.to_string();
+    for kw in ["idempotent", "missing_ok", "ETag", "existed", "dir.deleted", "/api/freshness", "/api/retention/apply", "/api/tokens"] {
+        assert!(help_s.contains(kw), "/api/help missing {kw}");
+    }
 }

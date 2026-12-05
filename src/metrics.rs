@@ -129,6 +129,8 @@ pub struct Metrics {
     pub replication_bytes: AtomicU64,
     pub replication_last_latency_ms: AtomicU64,
     pub node_replication_stats: Mutex<BTreeMap<String, NodeReplicationStats>>,
+    /// Observed prefix freshness: prefix -> (newest_mtime_unix_secs, age_secs).
+    pub prefix_freshness: Mutex<BTreeMap<String, (Option<f64>, Option<f64>)>>,
 }
 
 impl Default for Metrics {
@@ -192,6 +194,13 @@ impl Metrics {
             replication_bytes: AtomicU64::new(0),
             replication_last_latency_ms: AtomicU64::new(0),
             node_replication_stats: Mutex::new(BTreeMap::new()),
+            prefix_freshness: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn record_freshness(&self, prefix: &str, newest_mtime_secs: Option<f64>, age_secs: Option<f64>) {
+        if let Ok(mut m) = self.prefix_freshness.lock() {
+            m.insert(prefix.to_string(), (newest_mtime_secs, age_secs));
         }
     }
 
@@ -447,6 +456,25 @@ impl Metrics {
         counter(o, "ostore_dedup_online_bytes_saved_total", "Physical bytes saved by online hardlink deduplication.", st.dedup.online_bytes_saved.load(Ordering::Relaxed));
         counter(o, "ostore_dedup_gc_removed_total", "Unreferenced CAS blobs removed by garbage collection.", st.dedup.gc_removed.load(Ordering::Relaxed));
         counter(o, "ostore_dedup_gc_bytes_freed_total", "Physical bytes freed by CAS garbage collection.", st.dedup.gc_bytes_freed.load(Ordering::Relaxed));
+
+        if let Ok(m) = self.prefix_freshness.lock() {
+            if !m.is_empty() {
+                let _ = writeln!(o, "# HELP ostore_prefix_newest_mtime_seconds Unix timestamp of the newest file observed under a prefix.");
+                let _ = writeln!(o, "# TYPE ostore_prefix_newest_mtime_seconds gauge");
+                for (prefix, (mtime, _)) in m.iter() {
+                    if let Some(ts) = mtime {
+                        let _ = writeln!(o, "ostore_prefix_newest_mtime_seconds{{prefix=\"{}\"}} {:.0}", esc(prefix), ts);
+                    }
+                }
+                let _ = writeln!(o, "# HELP ostore_prefix_age_seconds Age in seconds of the newest file observed under a prefix.");
+                let _ = writeln!(o, "# TYPE ostore_prefix_age_seconds gauge");
+                for (prefix, (_, age)) in m.iter() {
+                    if let Some(a) = age {
+                        let _ = writeln!(o, "ostore_prefix_age_seconds{{prefix=\"{}\"}} {:.0}", esc(prefix), a);
+                    }
+                }
+            }
+        }
 
         if let Some(cluster) = &st.cluster {
             let statuses = cluster.get_node_statuses().await;

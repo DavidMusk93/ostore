@@ -18,9 +18,10 @@ pub const UPDATED: &str = "object.updated";
 pub const DELETED: &str = "object.deleted";
 pub const MOVED: &str = "object.moved";
 pub const MKDIR: &str = "object.mkdir";
+pub const DIR_DELETED: &str = "dir.deleted";
 
 /// All known event kinds, for help text and webhook defaults.
-pub const ALL_KINDS: [&str; 5] = [CREATED, UPDATED, DELETED, MOVED, MKDIR];
+pub const ALL_KINDS: [&str; 6] = [CREATED, UPDATED, DELETED, MOVED, MKDIR, DIR_DELETED];
 
 /// Control frame telling an SSE subscriber its cursor can't be honored
 /// (gap past the ring, or the subscriber lagged) and it must re-list.

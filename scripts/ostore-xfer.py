@@ -26,7 +26,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
+import fnmatch
 import hashlib
 import json
 import os
@@ -528,6 +530,424 @@ def cmd_put(client: HttpClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _list_remote_files(client: HttpClient, prefix: str, include_sha: bool = True) -> List[Dict]:
+    q = {
+        "path": prefix.strip("/"),
+        "recursive": "1",
+        "type": "file",
+        "missing_ok": "1",
+        "format": "ndjson",
+        "fields": "path,size,mtime,sha256" if include_sha else "path,size,mtime",
+    }
+    qs = urllib.parse.urlencode(q)
+    sc, hdrs, body = client.request("GET", f"/api/list?{qs}")
+    if sc == 404:
+        return []
+    if sc != 200:
+        raise RuntimeError(f"list failed (HTTP {sc}): {body.decode('utf-8', 'replace')}")
+    ct = hdrs.get("content-type", "")
+    text = body.decode("utf-8", "replace")
+    if "ndjson" in ct:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    data = json.loads(text)
+    return [e for e in data.get("entries", []) if e.get("type", "file") == "file"]
+
+
+def _upload_chunked(client: HttpClient, local: Path, remote_path: str, chunk_size: int = 1024 * 1024) -> Tuple[bool, int]:
+    """Upload a large file via P4 chunked CAS + X-Chunk-Manifest. Returns (used_chunked, bytes_uploaded)."""
+    chunks_meta: List[Dict] = []
+    chunk_offsets: Dict[str, Tuple[int, int]] = {}
+    full_hasher = hashlib.sha256()
+    offset = 0
+    with open(local, "rb") as f:
+        while True:
+            buf = f.read(chunk_size)
+            if not buf:
+                break
+            full_hasher.update(buf)
+            csha = hashlib.sha256(buf).hexdigest()
+            chunks_meta.append({"sha256": csha, "size": len(buf)})
+            chunk_offsets.setdefault(csha, (offset, len(buf)))
+            offset += len(buf)
+    full_sha = full_hasher.hexdigest()
+    unique_digests = list(chunk_offsets.keys())
+    sc, _, body = client.request(
+        "POST",
+        "/api/cas/chunks/exists",
+        headers={"Content-Type": "application/json"},
+        data=json.dumps({"digests": unique_digests}).encode("utf-8"),
+    )
+    if sc == 404:
+        return False, 0
+    if sc != 200:
+        raise RuntimeError(f"chunks/exists failed (HTTP {sc}): {body.decode('utf-8', 'replace')}")
+    missing = json.loads(body.decode("utf-8")).get("missing", [])
+    bytes_sent = 0
+    with open(local, "rb") as f:
+        for csha in missing:
+            off, length = chunk_offsets[csha]
+            f.seek(off)
+            chunk_bytes = f.read(length)
+            psc, _, pbody = client.request(
+                "PUT",
+                f"/api/cas/chunks/{csha}",
+                headers={"Content-Type": "application/octet-stream"},
+                data=chunk_bytes,
+            )
+            if psc != 200:
+                raise RuntimeError(f"PUT chunk {csha} failed (HTTP {psc}): {pbody.decode('utf-8', 'replace')}")
+            bytes_sent += len(chunk_bytes)
+
+    manifest = {
+        "chunk_size": chunk_size,
+        "chunks": chunks_meta,
+        "sha256": full_sha,
+    }
+    enc = encode_remote_path(remote_path)
+    msc, _, mbody = client.request(
+        "PUT",
+        f"/api/files/{enc}",
+        headers={
+            "Content-Type": "application/json",
+            "X-Chunk-Manifest": "1",
+        },
+        data=json.dumps(manifest).encode("utf-8"),
+    )
+    if msc != 200:
+        raise RuntimeError(f"X-Chunk-Manifest PUT failed (HTTP {msc}): {mbody.decode('utf-8', 'replace')}")
+    return True, bytes_sent
+
+
+def cmd_sync(client: HttpClient, args: argparse.Namespace) -> int:
+    local_root = Path(args.local_dir).resolve()
+    if not local_root.is_dir():
+        print(f"error: local_dir is not a directory: {local_root}", file=sys.stderr)
+        return 1
+    remote_prefix = args.remote_prefix.strip("/")
+    excludes = args.exclude or []
+    batch_max = parse_size(args.batch_max_size)
+    chunked_threshold = parse_size(args.chunked_threshold)
+
+    # 1. Scan local tree
+    local_files: Dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(local_root):
+        dirnames[:] = [d for d in dirnames if not any(fnmatch.fnmatch(d, pat) for pat in excludes)]
+        for fn in filenames:
+            full = Path(dirpath) / fn
+            rel = full.relative_to(local_root).as_posix()
+            if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fn, pat) for pat in excludes):
+                continue
+            local_files[rel] = full
+
+    # 2. Fetch remote tree
+    remote_entries = _list_remote_files(client, remote_prefix, include_sha=True)
+    remote_map: Dict[str, Dict] = {}
+    pfx = f"{remote_prefix}/" if remote_prefix else ""
+    for e in remote_entries:
+        p = e["path"]
+        rel = p[len(pfx):] if pfx and p.startswith(pfx) else p
+        remote_map[rel] = e
+
+    uploaded = 0
+    linked = 0
+    skipped = 0
+    deleted = 0
+    bytes_transferred = 0
+    bytes_saved = 0
+    lock = threading.Lock()
+
+    to_batch: List[Tuple[str, Path, str, int]] = []
+    to_upload: List[Tuple[str, Path, str, int]] = []
+
+    for rel, lpath in sorted(local_files.items()):
+        lsize = lpath.stat().st_size
+        lsha = _sha256_file(lpath)
+        rem = remote_map.get(rel)
+        if rem and rem.get("size") == lsize and rem.get("sha256") == lsha:
+            skipped += 1
+            bytes_saved += lsize
+            continue
+        rpath = f"{pfx}{rel}"
+        if lsize <= batch_max:
+            to_batch.append((rpath, lpath, lsha, lsize))
+        else:
+            to_upload.append((rpath, lpath, lsha, lsize))
+
+    # 3. Handle small files in batches (probing CAS for link_sha256 when size > 0)
+    if args.dry_run:
+        for rpath, _, _, sz in to_batch + to_upload:
+            print(f"[dry-run] PUT {rpath} ({fmt_bytes(sz)})")
+        uploaded = len(to_batch) + len(to_upload)
+    else:
+        batch_objs: List[Dict] = []
+        batch_bytes = 0
+        batch_meta: List[Tuple[bool, int]] = []
+
+        def flush_batch() -> None:
+            nonlocal batch_objs, batch_bytes, batch_meta, uploaded, linked, bytes_transferred, bytes_saved
+            if not batch_objs:
+                return
+            sc, _, body = client.request(
+                "POST",
+                "/api/batch",
+                headers={"Content-Type": "application/json"},
+                data=json.dumps({"objects": batch_objs}).encode("utf-8"),
+            )
+            if sc != 200:
+                raise RuntimeError(f"batch failed (HTTP {sc}): {body.decode('utf-8', 'replace')}")
+            for is_link, sz in batch_meta:
+                if is_link:
+                    linked += 1
+                    bytes_saved += sz
+                else:
+                    uploaded += 1
+                    bytes_transferred += sz
+            batch_objs = []
+            batch_bytes = 0
+            batch_meta = []
+
+        for rpath, lpath, lsha, lsize in to_batch:
+            use_link = False
+            if lsize > 0:
+                hsc, _, _ = client.request("HEAD", f"/api/cas/{lsha}")
+                use_link = hsc == 200
+            if use_link:
+                entry = {"path": rpath, "link_sha256": lsha}
+                add_bytes = 0
+            else:
+                raw = lpath.read_bytes()
+                entry = {"path": rpath, "data_b64": base64.b64encode(raw).decode("ascii")}
+                add_bytes = len(raw)
+            if len(batch_objs) >= 200 or batch_bytes + add_bytes > 12 * 1024 * 1024:
+                flush_batch()
+            batch_objs.append(entry)
+            batch_bytes += add_bytes
+            batch_meta.append((use_link, lsize))
+        flush_batch()
+
+        # 4. Handle larger files concurrently (CAS link -> chunked CAS -> plain PUT)
+        def upload_one(item: Tuple[str, Path, str, int]) -> None:
+            nonlocal uploaded, linked, bytes_transferred, bytes_saved
+            rpath, lpath, lsha, lsize = item
+            enc = encode_remote_path(rpath)
+            if lsize > 0:
+                hsc, _, _ = client.request("HEAD", f"/api/cas/{lsha}")
+                if hsc == 200:
+                    lsc, _, lbody = client.request(
+                        "PUT",
+                        f"/api/files/{enc}",
+                        headers={"X-Link-Sha256": lsha},
+                        data=b"",
+                    )
+                    if lsc == 200:
+                        with lock:
+                            linked += 1
+                            bytes_saved += lsize
+                        return
+            if lsize >= chunked_threshold:
+                ok, sent = _upload_chunked(client, lpath, rpath)
+                if ok:
+                    with lock:
+                        uploaded += 1
+                        bytes_transferred += sent
+                        bytes_saved += max(0, lsize - sent)
+                    return
+            data = lpath.read_bytes()
+            psc, _, pbody = client.request(
+                "PUT",
+                f"/api/files/{enc}",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Content-Sha256": lsha,
+                    "X-Skip-If-Same": "1",
+                },
+                data=data,
+            )
+            if psc != 200:
+                raise RuntimeError(f"PUT {rpath} failed (HTTP {psc}): {pbody.decode('utf-8', 'replace')}")
+            with lock:
+                uploaded += 1
+                bytes_transferred += lsize
+
+        if to_upload:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                futs = [pool.submit(upload_one, it) for it in to_upload]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+    # 5. Optional --delete + server-side prune
+    if args.delete:
+        extras = sorted(set(remote_map.keys()) - set(local_files.keys()))
+        for rel in extras:
+            rpath = f"{pfx}{rel}"
+            if args.dry_run:
+                print(f"[dry-run] DELETE {rpath}")
+                deleted += 1
+            else:
+                enc = encode_remote_path(rpath)
+                dsc, _, dbody = client.request("DELETE", f"/api/files/{enc}?idempotent=1")
+                if dsc != 200:
+                    raise RuntimeError(f"DELETE {rpath} failed (HTTP {dsc}): {dbody.decode('utf-8', 'replace')}")
+                deleted += 1
+        if extras and not args.dry_run:
+            qs = urllib.parse.urlencode({"path": remote_prefix})
+            client.request("POST", f"/api/prune?{qs}")
+
+    print(
+        f"SYNC OK: uploaded={uploaded} linked={linked} skipped={skipped} deleted={deleted} "
+        f"transferred={fmt_bytes(bytes_transferred)} saved={fmt_bytes(bytes_saved)}"
+    )
+    return 0
+
+
+def cmd_restore(client: HttpClient, args: argparse.Namespace) -> int:
+    remote_prefix = args.remote_prefix.strip("/")
+    local_root = Path(args.local_dir).resolve()
+    local_root.mkdir(parents=True, exist_ok=True)
+    pfx = f"{remote_prefix}/" if remote_prefix else ""
+
+    remote_entries = _list_remote_files(client, remote_prefix, include_sha=True)
+    downloaded = 0
+    skipped = 0
+    bytes_transferred = 0
+    lock = threading.Lock()
+    remote_rels = set()
+
+    def restore_one(e: Dict) -> None:
+        nonlocal downloaded, skipped, bytes_transferred
+        rpath = e["path"]
+        rel = rpath[len(pfx):] if pfx and rpath.startswith(pfx) else rpath
+        dest = local_root / rel
+        rsize = int(e.get("size", 0))
+        rsha = e.get("sha256")
+        if dest.is_file() and dest.stat().st_size == rsize:
+            if not rsha or _sha256_file(dest) == rsha:
+                with lock:
+                    skipped += 1
+                return
+        if args.dry_run:
+            print(f"[dry-run] GET {rpath} -> {dest} ({fmt_bytes(rsize)})")
+            with lock:
+                downloaded += 1
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        enc = encode_remote_path(rpath)
+        sc, _, body = client.request("GET", f"/api/files/{enc}")
+        if sc != 200:
+            raise RuntimeError(f"GET {rpath} failed (HTTP {sc}): {body.decode('utf-8', 'replace')}")
+        if not args.no_verify and rsha:
+            got = hashlib.sha256(body).hexdigest()
+            if got != rsha:
+                raise RuntimeError(f"SHA-256 mismatch on {rpath}: expected {rsha}, got {got}")
+        tmp = dest.with_name(f".{dest.name}.ostore-restore-{os.getpid()}-{threading.get_ident()}")
+        tmp.write_bytes(body)
+        os.replace(tmp, dest)
+        with lock:
+            downloaded += 1
+            bytes_transferred += len(body)
+
+    for e in remote_entries:
+        rpath = e["path"]
+        rel = rpath[len(pfx):] if pfx and rpath.startswith(pfx) else rpath
+        remote_rels.add(rel)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futs = [pool.submit(restore_one, e) for e in remote_entries]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    deleted = 0
+    if args.delete:
+        for dirpath, _, filenames in os.walk(local_root, topdown=False):
+            for fn in filenames:
+                full = Path(dirpath) / fn
+                rel = full.relative_to(local_root).as_posix()
+                if rel not in remote_rels:
+                    if args.dry_run:
+                        print(f"[dry-run] REMOVE {full}")
+                    else:
+                        full.unlink()
+                    deleted += 1
+
+    print(
+        f"RESTORE OK: downloaded={downloaded} skipped={skipped} deleted={deleted} "
+        f"transferred={fmt_bytes(bytes_transferred)}"
+    )
+    return 0
+
+
+def cmd_ls(client: HttpClient, args: argparse.Namespace) -> int:
+    q = {"path": (args.remote_prefix or "").strip("/"), "missing_ok": "1"}
+    if args.recursive:
+        q["recursive"] = "1"
+    sc, _, body = client.request("GET", f"/api/list?{urllib.parse.urlencode(q)}")
+    if sc != 200:
+        print(f"error: HTTP {sc}: {body.decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(body.decode("utf-8"))
+        return 0
+    data = json.loads(body.decode("utf-8"))
+    for e in data.get("entries", []):
+        kind = "d" if e["type"] == "dir" else "-"
+        sz = fmt_bytes(e.get("size", 0))
+        print(f"{kind}  {sz:>10}  {e.get('mtime', '')[:19]}  {e['path']}")
+    return 0
+
+
+def cmd_rm(client: HttpClient, args: argparse.Namespace) -> int:
+    clean = args.remote_path.strip("/")
+    if args.recursive:
+        qs = urllib.parse.urlencode({"path": clean, "recursive": "1", "idempotent": "1"})
+        sc, _, body = client.request("DELETE", f"/api/dir?{qs}")
+    else:
+        enc = encode_remote_path(clean)
+        sc, _, body = client.request("DELETE", f"/api/files/{enc}?idempotent=1")
+    if sc != 200:
+        print(f"error: HTTP {sc}: {body.decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    print(body.decode("utf-8"))
+    return 0
+
+
+def cmd_prune(client: HttpClient, args: argparse.Namespace) -> int:
+    q = {"path": (args.remote_prefix or "").strip("/")}
+    if args.dry_run:
+        q["dry_run"] = "1"
+    sc, _, body = client.request("POST", f"/api/prune?{urllib.parse.urlencode(q)}")
+    if sc != 200:
+        print(f"error: HTTP {sc}: {body.decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    print(body.decode("utf-8"))
+    return 0
+
+
+def cmd_freshness(client: HttpClient, args: argparse.Namespace) -> int:
+    q = {"prefix": (args.remote_prefix or "").strip("/")}
+    if args.max_age is not None:
+        q["max_age_sec"] = str(args.max_age)
+    if args.suffix:
+        q["suffix"] = args.suffix
+    sc, _, body = client.request("GET", f"/api/freshness?{urllib.parse.urlencode(q)}")
+    if sc != 200:
+        print(f"error: HTTP {sc}: {body.decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    data = json.loads(body.decode("utf-8"))
+    print(json.dumps(data, indent=2))
+    return 1 if data.get("stale") else 0
+
+
 def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--url", default=argparse.SUPPRESS, help="ostore base URL (env: OSTORE_URL)")
@@ -538,16 +958,8 @@ def main() -> int:
     common.add_argument("--retries", type=int, default=argparse.SUPPRESS, help="Retries per chunk (default: 8)")
 
     parser = argparse.ArgumentParser(
-        description="Resumable parallel chunked download & multipart upload CLI for ostore",
+        description="Resumable parallel transfer, sync, and restore CLI for ostore",
         parents=[common],
-    )
-    parser.set_defaults(
-        url=os.environ.get("OSTORE_URL", "http://127.0.0.1:8781"),
-        token=os.environ.get("OSTORE_TOKEN", ""),
-        proxy=os.environ.get("OSTORE_PROXY", None),
-        use_curl=False,
-        timeout=45,
-        retries=8,
     )
 
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -567,11 +979,61 @@ def main() -> int:
     p_put.add_argument("-c", "--chunk-size", default="8M", help="Part size, e.g. 4M, 8M, 16M (default: 8M)")
     p_put.add_argument("--no-resume", action="store_true", help="Start a fresh upload session")
 
+    p_sync = sub.add_parser("sync", help="Sync local directory to remote prefix (CAS link + batch + chunked)", parents=[common])
+    p_sync.add_argument("local_dir", help="Local directory to sync")
+    p_sync.add_argument("remote_prefix", help="Remote ostore prefix")
+    p_sync.add_argument("-j", "--concurrency", type=int, default=6, help="Parallel workers (default: 6)")
+    p_sync.add_argument("--delete", action="store_true", help="Delete remote files missing locally and prune empty dirs")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying remote")
+    p_sync.add_argument("--exclude", action="append", default=[], help="Glob pattern to exclude (repeatable)")
+    p_sync.add_argument("--batch-max-size", default="256K", help="Max single-file size to pack into /api/batch (default: 256K)")
+    p_sync.add_argument("--chunked-threshold", default="4M", help="Min file size for chunked CAS assembly (default: 4M)")
+
+    p_restore = sub.add_parser("restore", help="Restore remote prefix to local directory (works with RO tokens)", parents=[common])
+    p_restore.add_argument("remote_prefix", help="Remote ostore prefix")
+    p_restore.add_argument("local_dir", help="Local destination directory")
+    p_restore.add_argument("-j", "--concurrency", type=int, default=6, help="Parallel downloads (default: 6)")
+    p_restore.add_argument("--delete", action="store_true", help="Remove local files not present remotely")
+    p_restore.add_argument("--dry-run", action="store_true", help="Preview changes without writing locally")
+    p_restore.add_argument("--no-verify", action="store_true", help="Skip SHA-256 verification")
+
+    p_ls = sub.add_parser("ls", help="List remote prefix", parents=[common])
+    p_ls.add_argument("remote_prefix", nargs="?", default="", help="Remote prefix (default root)")
+    p_ls.add_argument("-r", "--recursive", action="store_true", help="List recursively")
+    p_ls.add_argument("--json", action="store_true", help="Raw JSON output")
+
+    p_rm = sub.add_parser("rm", help="Delete remote file or directory", parents=[common])
+    p_rm.add_argument("remote_path", help="Remote path")
+    p_rm.add_argument("-r", "--recursive", action="store_true", help="Recursively delete directory")
+
+    p_prune = sub.add_parser("prune", help="Prune empty directory tombstones", parents=[common])
+    p_prune.add_argument("remote_prefix", nargs="?", default="", help="Remote prefix (default root)")
+    p_prune.add_argument("--dry-run", action="store_true", help="Preview empty dirs without deleting")
+
+    p_fresh = sub.add_parser("freshness", help="Check prefix freshness (exits non-zero if stale)", parents=[common])
+    p_fresh.add_argument("remote_prefix", nargs="?", default="", help="Remote prefix")
+    p_fresh.add_argument("--max-age", type=int, default=None, help="Max age in seconds before stale")
+    p_fresh.add_argument("--suffix", default=None, help="Optional filename suffix filter")
+
     args = parser.parse_args()
+    args.url = getattr(args, "url", None) or os.environ.get("OSTORE_URL", "http://127.0.0.1:8781")
+    args.token = getattr(args, "token", None) or os.environ.get("OSTORE_TOKEN", "")
+    args.proxy = getattr(args, "proxy", None) or os.environ.get("OSTORE_PROXY", None)
+    args.use_curl = getattr(args, "use_curl", False)
+    args.timeout = getattr(args, "timeout", 45)
+    args.retries = getattr(args, "retries", 8)
     client = HttpClient(args.url, args.token, args.proxy, args.timeout, args.use_curl)
-    if args.cmd == "get":
-        return cmd_get(client, args)
-    return cmd_put(client, args)
+    dispatch = {
+        "get": cmd_get,
+        "put": cmd_put,
+        "sync": cmd_sync,
+        "restore": cmd_restore,
+        "ls": cmd_ls,
+        "rm": cmd_rm,
+        "prune": cmd_prune,
+        "freshness": cmd_freshness,
+    }
+    return dispatch[args.cmd](client, args)
 
 
 if __name__ == "__main__":

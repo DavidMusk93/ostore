@@ -101,11 +101,91 @@ impl DedupStore {
         self.root.join(META_DIR).join(CAS_DIR)
     }
 
-    fn cas_path(&self, sha256: &str) -> Option<PathBuf> {
-        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+    pub fn cas_path(&self, sha256: &str) -> Option<PathBuf> {
+        let s = sha256.trim().to_ascii_lowercase();
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        Some(self.cas_root().join(&sha256[..2]).join(sha256))
+        Some(self.cas_root().join(&s[..2]).join(s))
+    }
+
+    /// Inspect a CAS blob by SHA-256 hex. Returns `Some((size, nlink))` if present.
+    pub async fn stat_cas(&self, sha256: &str) -> Option<(u64, u64)> {
+        let cas_path = self.cas_path(sha256)?;
+        let _guard = self.lock.read().await;
+        let meta = tokio::fs::symlink_metadata(&cas_path).await.ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let nlink = meta.nlink();
+        #[cfg(not(unix))]
+        let nlink = 1u64;
+        Some((meta.len(), nlink))
+    }
+
+    /// Atomically hardlink an existing CAS blob (`sha256`) to `abs`.
+    /// Returns `Ok(Some(size))` if linked, `Ok(None)` if the CAS blob does not exist.
+    pub async fn link_from_cas(&self, sha256: &str, abs: &Path) -> std::io::Result<Option<u64>> {
+        let Some(cas_path) = self.cas_path(sha256) else {
+            return Ok(None);
+        };
+        let _guard = self.lock.read().await;
+        let cas_meta = match tokio::fs::symlink_metadata(&cas_path).await {
+            Ok(m) if m.is_file() => m,
+            _ => return Ok(None),
+        };
+        let size = cas_meta.len();
+        if let Some(parent) = abs.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        #[cfg(unix)]
+        if let Ok(abs_meta) = tokio::fs::symlink_metadata(abs).await {
+            if abs_meta.is_file()
+                && abs_meta.dev() == cas_meta.dev()
+                && abs_meta.ino() == cas_meta.ino()
+            {
+                touch_mtime(abs, SystemTime::now());
+                self.online_hits.fetch_add(1, Ordering::Relaxed);
+                self.online_bytes_saved.fetch_add(size, Ordering::Relaxed);
+                return Ok(Some(size));
+            }
+        }
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_link = PathBuf::from(format!(
+            "{}{}caslink-{}-{seq}",
+            abs.display(),
+            crate::TMP_MARKER,
+            std::process::id()
+        ));
+        match tokio::fs::hard_link(&cas_path, &tmp_link).await {
+            Ok(()) => {
+                if let Err(e) = tokio::fs::rename(&tmp_link, abs).await {
+                    let _ = tokio::fs::remove_file(&tmp_link).await;
+                    return Err(e);
+                }
+                let _ = tokio::fs::remove_file(&tmp_link).await;
+                touch_mtime(abs, SystemTime::now());
+                self.online_hits.fetch_add(1, Ordering::Relaxed);
+                self.online_bytes_saved.fetch_add(size, Ordering::Relaxed);
+                Ok(Some(size))
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&tmp_link).await;
+                // Fallback when hardlinks aren't supported on this FS: copy from CAS to tmp and rename.
+                tokio::fs::copy(&cas_path, &tmp_link).await?;
+                if let Err(e) = tokio::fs::rename(&tmp_link, abs).await {
+                    let _ = tokio::fs::remove_file(&tmp_link).await;
+                    return Err(e);
+                }
+                self.online_hits.fetch_add(1, Ordering::Relaxed);
+                self.online_bytes_saved.fetch_add(size, Ordering::Relaxed);
+                Ok(Some(size))
+            }
+        }
     }
 
     /// Commit a freshly written and fsync'd temp file `tmp` to destination `abs`
