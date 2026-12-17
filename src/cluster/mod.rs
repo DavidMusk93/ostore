@@ -305,6 +305,7 @@ pub struct ClusterManager {
     cache: Arc<crate::ChecksumCache>,
     metrics: Arc<RwLock<Option<Arc<crate::metrics::Metrics>>>>,
     dedup: Arc<RwLock<Option<Arc<crate::dedup::DedupStore>>>>,
+    replicate_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 struct SyncGuard {
@@ -399,6 +400,7 @@ impl ClusterManager {
             cache,
             metrics: Arc::new(RwLock::new(None)),
             dedup: Arc::new(RwLock::new(None)),
+            replicate_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 
@@ -899,6 +901,7 @@ impl ClusterManager {
         let size = tokio::fs::metadata(abs_path).await.map(|m| m.len()).unwrap_or(0);
         match tokio::fs::remove_file(abs_path).await {
             Ok(()) => {
+                self.cache.invalidate(abs_path).await;
                 if let Some(dedup) = self.dedup.read().await.clone() {
                     let report = dedup.gc().await;
                     if report.removed > 0 {
@@ -933,6 +936,10 @@ impl ClusterManager {
             return;
         }
         tokio::spawn(async move {
+            let _permit = match self.replicate_semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
             self.replicate_put(&rel_path, &abs_path).await;
         });
     }
@@ -1030,6 +1037,10 @@ impl ClusterManager {
         }
         let nodes = self.config.read().unwrap().nodes.clone();
         tokio::spawn(async move {
+            let _permit = match self.replicate_semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
             for node in nodes {
                 if node.is_local || !self.should_replicate_to_node(&node, &rel_path) {
                     continue;

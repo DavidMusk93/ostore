@@ -46,6 +46,9 @@ pub use routes::build_router;
 /// Marker embedded in in-flight upload temp file names.
 pub const TMP_MARKER: &str = ".ostore-tmp-";
 
+const MAX_CHECKSUM_CACHE_ENTRIES: usize = 16_384;
+const MAX_DIR_SIZE_CACHE_ENTRIES: usize = 4_096;
+
 /// Fast in-memory cache of (size, mtime_nanos) -> (md5_hex, sha256_hex) to eliminate
 /// disk re-reads on /api/list, diff scans, and cluster syncs.
 #[derive(Default)]
@@ -92,17 +95,38 @@ impl ChecksumCache {
         // Cache miss: compute both MD5 and SHA-256 in a single streaming disk read
         let (md5, sha) = crate::routes::files::md5_and_sha256_file(abs).await?;
         let mut lock = self.cache.write().await;
+        if lock.len() >= MAX_CHECKSUM_CACHE_ENTRIES {
+            let mut keep = true;
+            lock.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
         lock.insert(abs.to_path_buf(), (size, mtime, md5.clone(), sha.clone()));
         Ok((md5, sha))
     }
 
     pub async fn insert(&self, abs: &Path, size: u64, mtime: u128, md5: String) {
         let mut lock = self.cache.write().await;
+        if lock.len() >= MAX_CHECKSUM_CACHE_ENTRIES {
+            let mut keep = true;
+            lock.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
         lock.insert(abs.to_path_buf(), (size, mtime, md5, String::new()));
     }
 
     pub async fn insert_both(&self, abs: &Path, size: u64, mtime: u128, md5: String, sha: String) {
         let mut lock = self.cache.write().await;
+        if lock.len() >= MAX_CHECKSUM_CACHE_ENTRIES {
+            let mut keep = true;
+            lock.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
         lock.insert(abs.to_path_buf(), (size, mtime, md5, sha));
     }
 
@@ -169,6 +193,13 @@ impl DirSizeCache {
         // Cache miss: compute total size of directory
         let (bytes, count) = scan_dir_recursive(abs).await;
         let mut lock = self.cache.write().await;
+        if lock.len() >= MAX_DIR_SIZE_CACHE_ENTRIES {
+            let mut keep = true;
+            lock.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
+        }
         lock.insert(abs.to_path_buf(), (mtime, bytes, count));
         (bytes, count)
     }

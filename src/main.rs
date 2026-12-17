@@ -6,6 +6,12 @@ use ostore::build_router;
 use ostore::config::Config;
 use tracing_subscriber::EnvFilter;
 
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:2\0";
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()

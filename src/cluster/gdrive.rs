@@ -52,6 +52,24 @@ pub struct GDriveFileMeta {
     pub is_dir: bool,
 }
 
+const MAX_FOLDER_ID_CACHE: usize = 2_048;
+const MAX_METADATA_CACHE: usize = 8_192;
+const MAX_DIR_LISTING_CACHE: usize = 512;
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn prune_ttl_map<V>(map: &mut HashMap<String, (Instant, V)>, max_len: usize) {
+    if map.len() >= max_len {
+        map.retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+    }
+    if map.len() >= max_len {
+        let mut keep = true;
+        map.retain(|_, _| {
+            keep = !keep;
+            keep
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct GDriveClient {
     pub config: Arc<RwLock<GDriveConfig>>,
@@ -473,6 +491,9 @@ impl GDriveClient {
             };
 
             let mut lock = self.folder_id_cache.write().await;
+            if lock.len() >= MAX_FOLDER_ID_CACHE {
+                lock.clear();
+            }
             lock.insert(current_path.clone(), target_folder_id.clone());
             current_parent_id = target_folder_id;
         }
@@ -529,6 +550,9 @@ impl GDriveClient {
                 let fl: FileListResponse = resp.json().await.map_err(|e| e.to_string())?;
                 if let Some(existing) = fl.files.into_iter().next() {
                     let mut lock = self.folder_id_cache.write().await;
+                    if lock.len() >= MAX_FOLDER_ID_CACHE {
+                        lock.clear();
+                    }
                     lock.insert(current_path.clone(), existing.id.clone());
                     current_parent_id = existing.id;
                 } else {
@@ -558,6 +582,7 @@ impl GDriveClient {
             Some(id) => id,
             None => {
                 let mut lock = self.dir_listing_cache.write().await;
+                prune_ttl_map(&mut lock, MAX_DIR_LISTING_CACHE);
                 lock.insert(rel_dir.to_string(), (Instant::now(), Vec::new()));
                 return Ok(Vec::new());
             }
@@ -609,10 +634,11 @@ impl GDriveClient {
                 } else {
                     format!("{rel_dir}/{}", meta.name)
                 };
-                self.metadata_cache
-                    .write()
-                    .await
-                    .insert(file_rel, (Instant::now(), meta.clone()));
+                {
+                    let mut mlock = self.metadata_cache.write().await;
+                    prune_ttl_map(&mut mlock, MAX_METADATA_CACHE);
+                    mlock.insert(file_rel, (Instant::now(), meta.clone()));
+                }
                 results.push(meta);
             }
 
@@ -625,10 +651,11 @@ impl GDriveClient {
             break;
         }
 
-        self.dir_listing_cache
-            .write()
-            .await
-            .insert(rel_dir, (Instant::now(), results.clone()));
+        {
+            let mut dlock = self.dir_listing_cache.write().await;
+            prune_ttl_map(&mut dlock, MAX_DIR_LISTING_CACHE);
+            dlock.insert(rel_dir, (Instant::now(), results.clone()));
+        }
 
         Ok(results)
     }
@@ -708,9 +735,11 @@ impl GDriveClient {
             )
             .await?
         } else {
-            let file_bytes = tokio::fs::read(abs_path)
-                .await
-                .map_err(|e| format!("read file for gdrive upload error: {e}"))?;
+            let file_bytes = axum::body::Bytes::from(
+                tokio::fs::read(abs_path)
+                    .await
+                    .map_err(|e| format!("read file for gdrive upload error: {e}"))?,
+            );
 
             if let Some(exist) = existing {
                 // Update file content via PATCH
@@ -761,6 +790,8 @@ impl GDriveClient {
                 body.extend_from_slice(&file_bytes);
 
                 body.extend_from_slice(close_delim.as_bytes());
+                drop(file_bytes);
+                let body = axum::body::Bytes::from(body);
 
                 let url = format!("{GDRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,mimeType,size,md5Checksum,modifiedTime");
                 let resp = self
@@ -794,10 +825,11 @@ impl GDriveClient {
         };
 
         // Cache update: insert into metadata cache and update dir listing cache in-place
-        self.metadata_cache
-            .write()
-            .await
-            .insert(rel_path.clone(), (Instant::now(), meta.clone()));
+        {
+            let mut mlock = self.metadata_cache.write().await;
+            prune_ttl_map(&mut mlock, MAX_METADATA_CACHE);
+            mlock.insert(rel_path.clone(), (Instant::now(), meta.clone()));
+        }
         {
             let mut dlock = self.dir_listing_cache.write().await;
             if let Some((_, list)) = dlock.get_mut(parent_dir) {
@@ -987,17 +1019,19 @@ impl GDriveClient {
             .ok_or_else(|| "gdrive resumable upload missing Location header".to_string())?
             .to_string();
 
-        // 16 MiB chunk size (must be a multiple of 256 KiB per Google Drive API spec).
-        const CHUNK_SIZE: usize = 16 * 1024 * 1024;
+        // 4 MiB chunk size (must be a multiple of 256 KiB per Google Drive API spec).
+        // Move each chunk directly into Bytes without double-buffering.
+        const CHUNK_SIZE: usize = 4 * 1024 * 1024;
         let mut file = tokio::fs::File::open(abs_path)
             .await
             .map_err(|e| format!("open file for resumable upload: {e}"))?;
-        let mut buf = vec![0u8; CHUNK_SIZE];
         let mut offset: u64 = 0;
 
         while offset < total_size {
+            let to_read = (total_size - offset).min(CHUNK_SIZE as u64) as usize;
+            let mut buf = vec![0u8; to_read];
             let mut filled = 0usize;
-            while filled < CHUNK_SIZE && offset + (filled as u64) < total_size {
+            while filled < to_read {
                 let n = file
                     .read(&mut buf[filled..])
                     .await
@@ -1010,9 +1044,10 @@ impl GDriveClient {
             if filled == 0 {
                 break;
             }
+            buf.truncate(filled);
             let end = offset + (filled as u64) - 1;
             let content_range = format!("bytes {offset}-{end}/{total_size}");
-            let chunk_bytes = axum::body::Bytes::copy_from_slice(&buf[..filled]);
+            let chunk_bytes = axum::body::Bytes::from(buf);
 
             let resp = self
                 .client
