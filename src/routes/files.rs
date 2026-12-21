@@ -882,15 +882,21 @@ async fn serve_from_l3_gdrive(
     let Some(cluster) = &st.cluster else {
         return Err(ApiError::not_found(rel));
     };
+    if !cluster.should_l3_offload(rel) {
+        return Err(ApiError::not_found(rel));
+    }
     let Some(gdrive) = cluster.gdrive_client().await else {
         return Err(ApiError::not_found(rel));
     };
-    let gmeta = gdrive
-        .get_file_metadata(rel)
-        .await
-        .map_err(|e| ApiError::internal(format!("l3 gdrive stat error: {e}")))?
-        .filter(|m| !m.is_dir)
-        .ok_or_else(|| ApiError::not_found(rel))?;
+    let gmeta = match gdrive.get_file_metadata(rel).await {
+        Ok(Some(m)) if !m.is_dir => m,
+        Ok(_) => return Err(ApiError::not_found(rel)),
+        Err(e) => {
+            // Optional L3 plugin failure must never break primary ostore 404/GET.
+            tracing::warn!(path = %rel, error = %e, "l3 gdrive plugin degraded; returning 404");
+            return Err(ApiError::not_found(rel));
+        }
+    };
 
     let size = gmeta.size;
     let etag = match &gmeta.md5 {
@@ -1361,27 +1367,30 @@ pub async fn delete_file(
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if let Some(cluster) = &st.cluster {
-                if let Some(gdrive) = cluster.gdrive_client().await {
-                    match gdrive.get_file_metadata(&rel).await {
-                        Ok(Some(gmeta)) => {
-                            gdrive
-                                .delete_file(&rel)
-                                .await
-                                .map_err(|ge| ApiError::internal(format!("l3 gdrive delete error: {ge}")))?;
-                            st.invalidate_caches(&abs).await;
-                            st.publish(events::DELETED, &rel, gmeta.is_dir, None, None);
-                            cluster.invalidate_topology_cache().await;
-                            tracing::info!(path = %rel, "L3-only object deleted from Google Drive");
-                            return Ok(Json(json!({ "deleted": rel, "existed": true, "tier": "l3-gdrive" })));
-                        }
-                        Ok(None) => {
-                            if truthy(&q.idempotent) {
-                                return Ok(Json(json!({ "deleted": rel, "existed": false })));
+                if cluster.should_l3_offload(&rel) {
+                    if let Some(gdrive) = cluster.gdrive_client().await {
+                        match gdrive.get_file_metadata(&rel).await {
+                            Ok(Some(gmeta)) => {
+                                gdrive
+                                    .delete_file(&rel)
+                                    .await
+                                    .map_err(|ge| ApiError::internal(format!("l3 gdrive delete error: {ge}")))?;
+                                st.invalidate_caches(&abs).await;
+                                st.publish(events::DELETED, &rel, gmeta.is_dir, None, None);
+                                cluster.invalidate_topology_cache().await;
+                                tracing::info!(path = %rel, "L3-only object deleted from Google Drive");
+                                return Ok(Json(json!({ "deleted": rel, "existed": true, "tier": "l3-gdrive" })));
                             }
-                            return Err(ApiError::not_found(&rel));
-                        }
-                        Err(ge) => {
-                            return Err(ApiError::internal(format!("l3 gdrive stat error: {ge}")));
+                            Ok(None) => {
+                                if truthy(&q.idempotent) {
+                                    return Ok(Json(json!({ "deleted": rel, "existed": false })));
+                                }
+                                return Err(ApiError::not_found(&rel));
+                            }
+                            Err(ge) => {
+                                // Optional L3 plugin failure must never turn local NotFound into 500.
+                                tracing::warn!(path = %rel, error = %ge, "l3 gdrive plugin degraded on delete; treating as missing");
+                            }
                         }
                     }
                 }
