@@ -4,7 +4,7 @@
 //! latency is time-to-response-headers: streamed bodies (downloads, SSE) are
 //! accounted by the byte counters and subscriber gauges instead.
 
-use std::collections::BTreeMap;
+use bbtree::unsync::BBTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
@@ -73,9 +73,9 @@ impl Histogram {
 pub struct Metrics {
     started: Instant,
     /// (route, method, status) -> count
-    requests: Mutex<BTreeMap<(String, String, u16), u64>>,
+    requests: Mutex<BBTreeMap<(String, String, u16), u64>>,
     /// (route, method) -> latency histogram
-    latency: Mutex<BTreeMap<(String, String), Histogram>>,
+    latency: Mutex<BBTreeMap<(String, String), Histogram>>,
     pub http_in_flight: AtomicI64,
     pub upload_bytes: AtomicU64,
     pub download_bytes: AtomicU64,
@@ -123,14 +123,14 @@ pub struct Metrics {
     pub sync_last_scan_ms: AtomicU64,
     pub sync_last_probe_ms: AtomicU64,
     pub sync_last_transfer_ms: AtomicU64,
-    pub node_sync_stats: Mutex<BTreeMap<String, NodeSyncStats>>,
+    pub node_sync_stats: Mutex<BBTreeMap<String, NodeSyncStats>>,
     pub replication_success: AtomicU64,
     pub replication_failure: AtomicU64,
     pub replication_bytes: AtomicU64,
     pub replication_last_latency_ms: AtomicU64,
-    pub node_replication_stats: Mutex<BTreeMap<String, NodeReplicationStats>>,
+    pub node_replication_stats: Mutex<BBTreeMap<String, NodeReplicationStats>>,
     /// Observed prefix freshness: prefix -> (newest_mtime_unix_secs, age_secs).
-    pub prefix_freshness: Mutex<BTreeMap<String, (Option<f64>, Option<f64>)>>,
+    pub prefix_freshness: Mutex<BBTreeMap<String, (Option<f64>, Option<f64>)>>,
 }
 
 impl Default for Metrics {
@@ -143,8 +143,8 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
-            requests: Mutex::new(BTreeMap::new()),
-            latency: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BBTreeMap::new()),
+            latency: Mutex::new(BBTreeMap::new()),
             http_in_flight: AtomicI64::new(0),
             upload_bytes: AtomicU64::new(0),
             download_bytes: AtomicU64::new(0),
@@ -188,13 +188,13 @@ impl Metrics {
             sync_last_scan_ms: AtomicU64::new(0),
             sync_last_probe_ms: AtomicU64::new(0),
             sync_last_transfer_ms: AtomicU64::new(0),
-            node_sync_stats: Mutex::new(BTreeMap::new()),
+            node_sync_stats: Mutex::new(BBTreeMap::new()),
             replication_success: AtomicU64::new(0),
             replication_failure: AtomicU64::new(0),
             replication_bytes: AtomicU64::new(0),
             replication_last_latency_ms: AtomicU64::new(0),
-            node_replication_stats: Mutex::new(BTreeMap::new()),
-            prefix_freshness: Mutex::new(BTreeMap::new()),
+            node_replication_stats: Mutex::new(BBTreeMap::new()),
+            prefix_freshness: Mutex::new(BBTreeMap::new()),
         }
     }
 
@@ -679,7 +679,7 @@ impl Metrics {
         };
 
         // Node replication stats breakdown
-        let node_repl_stats: BTreeMap<String, serde_json::Value> = if let Ok(m) = self.node_replication_stats.lock() {
+        let node_repl_stats: BBTreeMap<String, serde_json::Value> = if let Ok(m) = self.node_replication_stats.lock() {
             m.iter()
                 .map(|(k, v)| {
                     (k.clone(), serde_json::json!({
@@ -691,11 +691,11 @@ impl Metrics {
                 })
                 .collect()
         } else {
-            BTreeMap::new()
+            BBTreeMap::new()
         };
 
         // Node sync stats breakdown
-        let node_sync_stats: BTreeMap<String, serde_json::Value> = if let Ok(m) = self.node_sync_stats.lock() {
+        let node_sync_stats: BBTreeMap<String, serde_json::Value> = if let Ok(m) = self.node_sync_stats.lock() {
             m.iter()
                 .map(|(k, v)| {
                     (k.clone(), serde_json::json!({
@@ -709,7 +709,7 @@ impl Metrics {
                 })
                 .collect()
         } else {
-            BTreeMap::new()
+            BBTreeMap::new()
         };
 
         serde_json::json!({
@@ -883,6 +883,7 @@ pub fn read_process_stat() -> Option<(f64, f64, u64)> {
     let stime_str = parts.next()?;
     let utime: u64 = utime_str.parse().ok()?;
     let stime: u64 = stime_str.parse().ok()?;
+    // SAFETY: sysconf with a libc constant has no pointer or lifetime preconditions.
     let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let tck = if clk_tck > 0 { clk_tck as f64 } else { 100.0 };
     Some(((utime as f64) / tck, (stime as f64) / tck, utime + stime))
@@ -893,6 +894,7 @@ pub fn read_process_mem() -> Option<(u64, u64)> {
     let mut parts = statm.split_whitespace();
     let size_pages: u64 = parts.next()?.parse().ok()?;
     let res_pages: u64 = parts.next()?.parse().ok()?;
+    // SAFETY: sysconf with a libc constant has no pointer or lifetime preconditions.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let ps = if page_size > 0 { page_size as u64 } else { 4096 };
     Some((res_pages * ps, size_pages * ps))

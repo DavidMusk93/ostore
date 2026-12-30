@@ -1,6 +1,6 @@
 //! S3 ListObjectsV2 (`GET /{bucket}?list-type=2`).
 
-use std::collections::BTreeSet;
+use bbtree::unsync::BBTreeSet;
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -62,7 +62,7 @@ pub async fn list_objects_v2(
 
     let list_root = list_base(&st.root, &prefix);
     let mut keys: Vec<ListRow> = Vec::new();
-    let mut prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut prefixes: BBTreeSet<String> = BBTreeSet::new();
     list_flat(
         &list_root.abs,
         &list_root.rel,
@@ -141,7 +141,7 @@ async fn list_flat(
     start_after: &str,
     limit: usize,
     keys: &mut Vec<ListRow>,
-    prefixes: &mut BTreeSet<String>,
+    prefixes: &mut BBTreeSet<String>,
 ) {
     let prefix_trim = prefix.trim_end_matches('/');
     let mut stack: Vec<(std::path::PathBuf, String)> = vec![(dir_abs.to_path_buf(), dir_rel.to_string())];
