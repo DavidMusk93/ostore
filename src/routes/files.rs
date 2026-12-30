@@ -510,6 +510,39 @@ pub async fn put_file(
     let (abs, rel) = paths::resolve_nonroot(&st.root, &path)?;
     let expected_len = parse_content_length(&headers)?;
     let expected_sha256 = parse_expected_sha256(&headers)?;
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let conditional = if_none_match == "*" || !if_match.is_empty();
+    let _condition_guard = if conditional { Some(st.condition_lock.lock().await) } else { None };
+    if conditional {
+        let existing = tokio::fs::metadata(&abs).await.ok();
+        if if_none_match == "*" && existing.is_some() {
+            return Err(ApiError::precondition_failed(format!("object already exists: {rel}")));
+        }
+        if !if_match.is_empty() {
+            let Some(meta) = existing else {
+                return Err(ApiError::precondition_failed(format!("object does not exist for If-Match: {rel}")));
+            };
+            let (etag, _) = etag_of(&meta);
+            let matched = if_match.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                candidate == "*" || candidate == etag
+            });
+            if !matched {
+                return Err(ApiError::precondition_failed(format!(
+                    "etag mismatch for {rel}: expected If-Match {if_match}, current {etag}"
+                )));
+            }
+        }
+    }
 
     // P3: X-Skip-If-Same: 1 checked BEFORE polling `body` so hyper does NOT send `100 Continue`.
     if header_truthy(&headers, "x-skip-if-same") {
@@ -1471,6 +1504,8 @@ pub async fn mkdir(
 pub struct MoveReq {
     from: String,
     to: String,
+    #[serde(default)]
+    if_absent: bool,
 }
 
 /// POST /api/move {"from","to"} — rename/move; destination parents are
@@ -1493,7 +1528,11 @@ pub async fn mv(
     if to_rel.starts_with(&format!("{from_rel}/")) {
         return Err(ApiError::bad_path("cannot move a directory into itself"));
     }
+    let _condition_guard = if req.if_absent { Some(st.condition_lock.lock().await) } else { None };
     let from_meta = tokio::fs::metadata(&from_abs).await.map_err(|e| io_err(e, &from_rel))?;
+    if req.if_absent && tokio::fs::metadata(&to_abs).await.is_ok() {
+        return Err(ApiError::conflict("ALREADY_EXISTS", format!("{to_rel} already exists")));
+    }
     if let Ok(to_meta) = tokio::fs::metadata(&to_abs).await {
         if to_meta.is_dir() {
             if from_meta.is_file() {

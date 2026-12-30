@@ -2369,3 +2369,42 @@ async fn p10_contract_cleanups_existed_etag_idempotent_delete_missing_ok() {
         assert!(help_s.contains(kw), "/api/help missing {kw}");
     }
 }
+
+#[tokio::test]
+async fn conditional_put_if_none_match_and_if_match_and_move_if_absent() {
+    let f = fixture();
+    async fn put(app: &Router, path: &str, data: &[u8], header_name: Option<&str>, header_value: Option<&str>) -> axum::response::Response {
+        let mut b = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/files/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        if let (Some(name), Some(value)) = (header_name, header_value) {
+            b = b.header(name, value);
+        }
+        app.clone().oneshot(b.body(Body::from(data.to_vec())).unwrap()).await.unwrap()
+    }
+    let created = put(&f.app, "cas/a.json", b"v1", Some("if-none-match"), Some("*")).await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let etag1 = created.headers()[header::ETAG].to_str().unwrap().to_string();
+    let duplicate = put(&f.app, "cas/a.json", b"v2", Some("if-none-match"), Some("*")).await;
+    assert_eq!(duplicate.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(body_json(duplicate).await["code"], "PRECONDITION_FAILED");
+    let stale = put(&f.app, "cas/a.json", b"v2", Some("if-match"), Some("\"stale\"")).await;
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+    let updated = put(&f.app, "cas/a.json", b"v2", Some("if-match"), Some(&etag1)).await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let etag2 = updated.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag1, etag2);
+    let missing = put(&f.app, "cas/new.json", b"v1", Some("if-match"), Some(&etag2)).await;
+    assert_eq!(missing.status(), StatusCode::PRECONDITION_FAILED);
+
+    let moved = f.app.clone().oneshot(req_json("POST", "/api/move", json!({"from": "cas/a.json", "to": "cas/b.json", "if_absent": true}))).await.unwrap();
+    assert_eq!(moved.status(), StatusCode::OK);
+    let created2 = put(&f.app, "cas/c.json", b"other", None, None).await;
+    assert_eq!(created2.status(), StatusCode::OK);
+    let conflict = f.app.clone().oneshot(req_json("POST", "/api/move", json!({"from": "cas/b.json", "to": "cas/c.json", "if_absent": true}))).await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(conflict).await["code"], "ALREADY_EXISTS");
+    let source = f.app.clone().oneshot(req("GET", "/api/stat?path=cas/b.json")).await.unwrap();
+    assert_eq!(source.status(), StatusCode::OK);
+}

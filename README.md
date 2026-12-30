@@ -85,7 +85,7 @@ are rejected with `400 BAD_PATH`.
 | POST/GET | `/api/feedback` | Agent feedback loop: submit or list bugs, perf issues, feature gaps, and workarounds (`PATCH`/`DELETE /api/feedback/{id}`). |
 | GET | `/api/list?path=&recursive=&checksums=` | List a directory. |
 | GET | `/api/stat?path=&checksums=` | Metadata for one object. |
-| PUT | `/api/files/{path}` | Raw-body streaming upload to an exact path. |
+| PUT | `/api/files/{path}` | Raw-body streaming upload to an exact path. Supports `If-None-Match: *` create-only and `If-Match: <etag>` compare-and-swap update (412 `PRECONDITION_FAILED` on conflict). |
 | POST | `/api/upload?path=<dir>` | multipart/form-data upload (browser FormData). |
 | POST | `/api/uploads` | Initiate a resumable multipart upload session (`{"path","size"?,"chunk_size"?,"sha256"?}`). |
 | GET | `/api/uploads/{id}` | Inspect a multipart upload session and its uploaded parts (for resume). |
@@ -100,7 +100,7 @@ are rejected with `400 BAD_PATH`.
 | POST | `/api/trash/{id}/restore` | Untrash an item in Google Drive. |
 | DELETE | `/api/trash/{id}` | Permanently delete an item from Google Drive Trash. |
 | POST | `/api/mkdir` | `{"path"}` — mkdir -p, idempotent. |
-| POST | `/api/move` | `{"from","to"}` — rename/move. |
+| POST | `/api/move` | `{"from","to","if_absent"?}` — rename/move; `if_absent=true` returns 409 `ALREADY_EXISTS` when destination exists (claim-safe). |
 | GET | `/api/events?since=&replay=&prefix=` | SSE stream; resumable by event id, optionally filtered to a path prefix (see [Events](#events)). |
 | POST | `/api/webhooks` | `{"url","events"?}` — register webhook. |
 | GET | `/api/webhooks` | List webhook registrations. |

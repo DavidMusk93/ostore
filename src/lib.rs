@@ -281,6 +281,9 @@ pub struct AppState {
     pub l3_cache: Arc<l3_cache::L3PageCache>,
     /// Least-privilege scoped prefix tokens (`OSTORE_SCOPED_TOKENS` + `.ostore/tokens.json`).
     pub scoped_tokens: Arc<auth::ScopedTokenStore>,
+    /// Serializes conditional write / no-overwrite move preconditions while
+    /// the operation commits, so CAS/lease claims cannot race within one node.
+    pub condition_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -334,6 +337,7 @@ impl AppState {
             feedback,
             l3_cache,
             scoped_tokens,
+            condition_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
